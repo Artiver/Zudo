@@ -1,0 +1,3 @@
+* text=auto
+# Rendered into the output reports: keep line endings identical on every platform.
+*.mako text eol=lf

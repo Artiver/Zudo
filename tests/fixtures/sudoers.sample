@@ -1,0 +1,12 @@
+Defaults env_reset
+
+Cmnd_Alias ADMIN_CMDS = /opt/scripts/backup.sh, /usr/bin/systemctl restart app
+User_Alias OPS = alice, bob
+
+alice ALL=(root) /opt/scripts/deploy.sh /srv/app
+bob ALL=(root) ADMIN_CMDS
+charlie ALL=(root) /usr/bin/vi /etc/hosts
+dave ALL=(ALL:ALL) /opt/sudo/dir/
+
+@includedir /etc/sudoers.d
+#include /etc/sudoers.local

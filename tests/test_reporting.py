@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from zudo.config import AgentConfig
+from zudo.pipeline.context import CollectionState
+from zudo.pipeline.phases.download import recover_downloaded
+from zudo.reporting import (
+    load_phase_result,
+    phase_json_path,
+    render_analyze,
+    render_audit,
+    render_discovery,
+    render_download,
+    render_judge,
+    save_manifest,
+    save_phase_result,
+    save_report,
+)
+
+
+def test_save_and_load_phase_result_round_trip(tmp_path: Path) -> None:
+    md_path = save_phase_result(tmp_path, 4, "Audit", {"findings": [], "files_audited": ["/a.sh"]}, "body text\n", "m1")
+    assert md_path == tmp_path / "agent4.md"
+    assert phase_json_path(tmp_path, 4) == tmp_path / "agent4.json"
+
+    data = load_phase_result(tmp_path, 4)
+    assert data is not None
+    assert data["phase"] == 4 and data["title"] == "Audit" and data["model"] == "m1"
+    assert data["findings"] == [] and data["files_audited"] == ["/a.sh"]
+    assert "generated_at" in data
+
+    md = md_path.read_text(encoding="utf-8")
+    assert md.startswith("# Agent 4 · Audit")
+    assert "- 模型：m1" in md
+    assert md.rstrip().endswith("body text")
+
+    assert load_phase_result(tmp_path, 5) is None
+
+
+def test_load_phase_result_rejects_corrupted_file(tmp_path: Path) -> None:
+    phase_json_path(tmp_path, 1).write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="corrupted phase result file"):
+        load_phase_result(tmp_path, 1)
+
+
+def test_save_report_and_manifest(tmp_path: Path) -> None:
+    report = save_report(tmp_path, "audit_report.json", "m", {"files_audited": ["/a"]}, ["boom"], "1/1 done")
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["model"] == "m" and data["files_audited"] == ["/a"]
+    assert data["errors"] == ["boom"] and data["progress"] == "1/1 done" and "generated_at" in data
+
+    state = CollectionState(output_dir=tmp_path, errors=["e"])
+    local_copy = tmp_path / "f"
+    local_copy.write_bytes(b"sudoers")
+    state.add_file("/etc/sudoers", local_copy)
+    state.audit_findings.append({"severity": "high"})
+    manifest = save_manifest(state, AgentConfig(api_key="x").model, {"start_phase": 1})
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    assert data["output_dir"] == str(tmp_path)
+    assert data["files"][0]["remote_path"] == "/etc/sudoers" and len(data["files"][0]["sha256"]) == 64
+    assert data["errors"] == ["e"] and data["audit_findings"] == [{"severity": "high"}]
+    assert data["start_phase"] == 1
+
+
+def test_recover_downloaded_prefers_agent3_json_then_scans_staging_dir(tmp_path: Path) -> None:
+    # Nothing there yet.
+    assert recover_downloaded(tmp_path) == {}
+
+    # Fallback: scan the local mirror of the staging dir.
+    mirror = tmp_path / "zudo" / "etc" / "sudoers.d"
+    mirror.mkdir(parents=True)
+    (mirror / "ops").write_text("x", encoding="utf-8")
+    (tmp_path / "zudo" / "opt" / "tool.sh").parent.mkdir()
+    (tmp_path / "zudo" / "opt" / "tool.sh").write_text("y", encoding="utf-8")
+    scanned = recover_downloaded(tmp_path)
+    assert set(scanned) == {"/etc/sudoers.d/ops", "/opt/tool.sh"}
+    assert scanned["/opt/tool.sh"] == tmp_path / "zudo" / "opt" / "tool.sh"
+
+    # Preferred: the mapping saved in agent3.json (entries whose local file is gone are skipped).
+    save_phase_result(
+        tmp_path, 3, "Download", {"downloaded": {"/etc/sudoers": str(mirror / "ops"), "/gone": "/nowhere"}}, "x"
+    )
+    assert recover_downloaded(tmp_path) == {"/etc/sudoers": mirror / "ops"}
+
+
+def test_renders(tmp_path: Path) -> None:
+    discovery = render_discovery(["/etc/sudoers"], ["oops"], {"/etc/sudoers": "4 rule(s)"})
+    assert "/etc/sudoers" in discovery and "4 rule(s)" in discovery and "oops" in discovery
+
+    analyze = render_analyze(
+        {"/etc/sudoers": [{"rule": "alice ALL = /opt/a.sh", "paths": ["/opt/a.sh", "/opt/dir/"]}]},
+        ["/opt/a.sh"],
+        {"/opt/a.sh": "Owner: root:root"},
+        {"/opt/dir/": "sudoers directory specification"},
+    )
+    assert "alice ALL = /opt/a.sh" in analyze and "Owner: root:root" in analyze
+    assert "sudoers directory specification" in analyze
+
+    download = render_download({"/a": tmp_path / "a", "/b": tmp_path / "b"})
+    assert download.index("| `/a` |") < download.index("| `/b` |")
+
+    findings = [
+        {"severity": "low", "title": "L", "file": "/l.sh", "poc": "run l", "code_snippet": "1: l"},
+        {"severity": "high", "title": "H", "file": "/h.sh", "poc": "run h"},
+    ]
+    audit = render_audit(findings, ["/h.sh", "/l.sh"], "2/2 文件已审计（全部完成）").replace(
+        "\r\n", "\n"
+    )  # templates may carry CRLF
+    assert "**high**: 1, **low**: 1" in audit  # ordered by severity, high first
+    assert audit.index("[HIGH] H") < audit.index("[LOW] L")
+    assert "```bash\nrun h\n```\n" in audit and "1: l" in audit
+    assert "> 审计进度：2/2 文件已审计（全部完成）" in audit
+
+    judged = [
+        {
+            "severity": "high",
+            "title": "H",
+            "file": "/h.sh",
+            "judge": {"verdict": "confirmed", "reasoning": "yes", "severity_adjusted": "medium"},
+        },
+        {"severity": "low", "title": "L", "file": "/h.sh"},
+    ]
+    judge_md = render_judge(judged, ["/h.sh"], "1/2 项发现在 1 个文件上完成判定（存在失败 Agent）").replace(
+        "\r\n", "\n"
+    )
+    assert "**可触发**: 1, **未判定**: 1" in judge_md
+    assert "原级别：high → 判定后级别：medium" in judge_md
+    assert "**[可触发]** H" in judge_md and "**[未判定]** L" in judge_md

@@ -1,0 +1,131 @@
+"""The Phase base classes and the batched fan-out helper shared by the LLM-driven phases."""
+
+from __future__ import annotations
+
+import asyncio
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from itertools import batched
+from pathlib import Path
+from typing import Any
+
+from loguru import logger
+
+from ..llm import AgentRunner, extract_json_objects, tools_by_name
+from ..reporting import save_phase_result, save_report
+from .context import PipelineContext
+
+PHASE_COUNT = 5
+# ``-s 4`` runs the audit phase only, fully locally (no SSH connection).
+AUDIT_ONLY_PHASE = 4
+
+
+class Phase(ABC):
+    """One pipeline phase: run its work, produce (agent{n}.json data, agent{n}.md body)."""
+
+    phase_id: int
+    title: str
+
+    def __init__(self, ctx: PipelineContext):
+        self.ctx = ctx
+
+    @property
+    def tag(self) -> str:
+        """Log prefix identifying the phase."""
+        return f"[AGENT] [{self.title}]"
+
+    @property
+    def output_dir(self) -> Path:
+        return self.ctx.output_dir
+
+    def script_context(self, path: str) -> tuple[str, str]:
+        """``(rules, metadata)`` prompt context for a sudoers-referenced file."""
+        ctx = self.ctx
+        rules = (
+            "\n".join(f"- {rule}" for rule in ctx.script_rules.get(path, [])) or "（未找到引用该文件的 sudoers 规则）"
+        )
+        metadata = ctx.script_metadata.get(path, "（未采集到该文件的元数据）")
+        return rules, metadata
+
+    @abstractmethod
+    async def execute(self) -> tuple[dict[str, Any], str] | None:
+        """Run the phase; return (agent{n}.json data, agent{n}.md body), or ``None`` to skip saving."""
+
+    async def run(self) -> Path | None:
+        """Execute the phase and persist its agent{n}.json / agent{n}.md artifacts."""
+        result = await self.execute()
+        if result is None:
+            return None
+        data, md_body = result
+        return save_phase_result(self.output_dir, self.phase_id, self.title, data, md_body, self.ctx.config.model)
+
+    def flush_progress(self, report_name: str, data: dict[str, Any], md_body: str, progress: str) -> Path:
+        """Persist partial results: the phase's report JSON plus its agent{n}.json / agent{n}.md.
+
+        Called after every batch so the on-disk report always reflects all
+        completed agents, even if a later batch crashes the phase.
+        """
+        report = save_report(self.output_dir, report_name, self.ctx.config.model, data, self.ctx.state.errors, progress)
+        save_phase_result(self.output_dir, self.phase_id, self.title, data, md_body, self.ctx.config.model)
+        logger.info(f"{self.tag} progress flushed — {progress}")
+        return report
+
+
+class AgentPhase(Phase):
+    """A phase driven by LLM agents: adds prompt rendering and the shared agent-run step."""
+
+    def __init__(self, ctx: PipelineContext, agent: AgentRunner):
+        super().__init__(ctx)
+        self.agent = agent
+
+    async def ask_agent(
+        self,
+        prompt_name: str,
+        *,
+        agent_name: str,
+        allowed_tools: Iterable[str],
+        **template_vars: Any,
+    ) -> list[dict[str, Any]]:
+        """Render the named prompt, run one agent on it and return the JSON objects from its reply."""
+        system_prompt, user_template = self.ctx.prompts[prompt_name]
+        async with self.ctx.agent_semaphore:
+            reply = await self.agent.run(
+                agent_name=agent_name,
+                system_prompt=system_prompt,
+                user_prompt=user_template.format(**template_vars),
+                allowed_tools=tools_by_name(allowed_tools),
+            )
+        return extract_json_objects(reply)
+
+
+def completion_status(*, final: bool, failed: int) -> str:
+    if not final:
+        return "（未全部完成）"
+    return "（存在失败 Agent）" if failed else "（全部完成）"
+
+
+async def run_batched[T](
+    items: Sequence[T],
+    run_one: Callable[[T], Awaitable[None]],
+    *,
+    batch_size: int,
+    on_failure: Callable[[T, BaseException], None],
+    after_batch: Callable[[Sequence[T], bool, int], None],
+) -> int:
+    """Run ``run_one`` over ``items`` in batches of at most ``batch_size`` concurrent calls.
+
+    A failing item is reported through ``on_failure`` and does not abort its
+    batch. After every batch ``after_batch(batch, is_final, failed_so_far)`` is
+    called so partial results can be persisted before the next batch starts.
+    Returns the number of failed items.
+    """
+    batches = list(batched(items, max(1, batch_size), strict=False))
+    failed = 0
+    for index, batch in enumerate(batches):
+        results = await asyncio.gather(*(run_one(item) for item in batch), return_exceptions=True)
+        for item, result in zip(batch, results, strict=False):
+            if isinstance(result, BaseException):
+                failed += 1
+                on_failure(item, result)
+        after_batch(batch, index == len(batches) - 1, failed)
+    return failed
