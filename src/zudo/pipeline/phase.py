@@ -39,11 +39,25 @@ class Phase(ABC):
         return self.ctx.output_dir
 
     def script_context(self, path: str) -> tuple[str, str]:
-        """``(rules, metadata)`` prompt context for a sudoers-referenced file."""
+        """``(rules, metadata)`` prompt context for a sudoers-referenced file.
+
+        The rules come from the phase-2 escalation items when there are any
+        (each rule with its escalation path and sudo command), else from the
+        plain rule list recovered from an older agent2.json.
+        """
         ctx = self.ctx
-        rules = (
-            "\n".join(f"- {rule}" for rule in ctx.script_rules.get(path, [])) or "（未找到引用该文件的 sudoers 规则）"
-        )
+        escalations = ctx.script_escalations.get(path)
+        if escalations:
+            rules = "\n".join(
+                f"- `{item.get('rule') or '（规则文本缺失）'}`\n"
+                f"  提权路径：{item.get('escalation_path') or '?'}；执行命令：`{item.get('command') or '?'}`"
+                for item in escalations
+            )
+        else:
+            rules = (
+                "\n".join(f"- {rule}" for rule in ctx.script_rules.get(path, []))
+                or "（未找到引用该文件的 sudoers 规则）"
+            )
         metadata = ctx.script_metadata.get(path, "（未采集到该文件的元数据）")
         return rules, metadata
 

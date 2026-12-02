@@ -91,13 +91,25 @@ def test_renders(tmp_path: Path) -> None:
     discovery = render_discovery(["/etc/sudoers"], ["oops"], {"/etc/sudoers": "4 rule(s)"})
     assert "/etc/sudoers" in discovery and "4 rule(s)" in discovery and "oops" in discovery
 
+    item = {
+        "config": "/etc/sudoers",
+        "rule": "user ALL=(root) NOPASSWD: /bin/bash /opt/a/b.sh *",
+        "escalation_path": "user -> root",
+        "script_path": "/opt/a/b.sh",
+        "command": "sudo /bin/bash /opt/a/b.sh",
+    }
     analyze = render_analyze(
-        {"/etc/sudoers": [{"rule": "alice ALL = /opt/a.sh", "paths": ["/opt/a.sh", "/opt/dir/"]}]},
-        ["/opt/a.sh"],
-        {"/opt/a.sh": "Owner: root:root"},
+        [item, {**item, "rule": "user ALL=(root) ALL", "script_path": "", "command": "sudo -i"}],
+        ["/etc/sudoers"],
+        ["/opt/a/b.sh"],
+        {"/opt/a/b.sh": "Owner: root:root"},
         {"/opt/dir/": "sudoers directory specification"},
+        progress="1/1 文件已分析（全部完成）",
     )
-    assert "alice ALL = /opt/a.sh" in analyze and "Owner: root:root" in analyze
+    assert "> 分析进度：1/1 文件已分析（全部完成）" in analyze
+    assert "提权路径：user -> root" in analyze and "执行命令：`sudo /bin/bash /opt/a/b.sh`" in analyze
+    assert "脚本路径：`/opt/a/b.sh`" in analyze and "Owner: root:root" in analyze
+    assert "脚本路径：（无，命令不是单个具体文件）" in analyze
     assert "sudoers directory specification" in analyze
 
     download = render_download({"/a": tmp_path / "a", "/b": tmp_path / "b"})

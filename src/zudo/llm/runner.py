@@ -30,7 +30,12 @@ class AgentRunner:
         user_prompt: str,
         allowed_tools: Sequence[dict[str, Any]],
     ) -> str:
-        """Run one agent conversation and return the final message content."""
+        """Run one agent conversation and return the final message content.
+
+        When ``allowed_tools`` is empty the request carries no ``tools`` /
+        ``tool_choice`` at all (the API rejects an empty tool list), so the
+        model answers in a single turn.
+        """
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -40,12 +45,11 @@ class AgentRunner:
         content = ""
 
         for iteration in range(1, self.config.max_iterations + 1):
-            response = await self.client.chat.completions.create(
-                model=self.config.model,
-                messages=messages,
-                tools=list(allowed_tools),
-                tool_choice="auto",
-            )
+            request: dict[str, Any] = {"model": self.config.model, "messages": messages}
+            if allowed_tools:
+                request["tools"] = list(allowed_tools)
+                request["tool_choice"] = "auto"
+            response = await self.client.chat.completions.create(**request)
             usage = getattr(response, "usage", None)
             if usage:
                 tokens["prompt"] += usage.prompt_tokens

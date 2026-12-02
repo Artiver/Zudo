@@ -44,13 +44,32 @@ def render_discovery(sudoers_files: list[str], errors: list[str], pysudoers: dic
 
 
 def render_analyze(
-    per_file: dict[str, list[dict[str, Any]]],
+    escalations: list[dict[str, Any]],
+    files_analyzed: list[str],
     script_paths: list[str],
     metadata: dict[str, str],
     dropped: dict[str, str],
+    resolved: dict[str, str] | None = None,
+    progress: str = "",
 ) -> str:
+    """The phase-2 body: the escalation items of every sudoers file, then the verified script paths.
+
+    ``resolved`` (symlink -> actual path) lets an item show the metadata of
+    the actual path phase 3 downloads; it is attached to each item as ``target``.
+    """
+    resolved = resolved or {}
+    per_file: dict[str, list[dict[str, Any]]] = {}
+    for item in escalations:
+        script = str(item.get("script_path") or "")
+        per_file.setdefault(str(item.get("config", "?")), []).append({**item, "target": resolved.get(script, script)})
     return _render_body(
-        "analyze.md.mako", per_file=per_file, script_paths=script_paths, metadata=metadata, dropped=dropped
+        "analyze.md.mako",
+        files_analyzed=files_analyzed,
+        per_file=per_file,
+        script_paths=script_paths,
+        metadata=metadata,
+        dropped=dropped,
+        progress=progress,
     )
 
 

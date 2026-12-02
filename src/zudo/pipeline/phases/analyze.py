@@ -1,104 +1,83 @@
-"""Phase 2: deterministic sudoers analysis — parse with pysudoers, verify referenced scripts.
+"""Phase 2: LLM sudoers analysis — one agent per sudoers file extracts every escalation.
 
-No LLM agent is involved. Every sudoers file downloaded in phase 1 is parsed
-with pysudoers; the commands referenced by its rules are inspected and those
-given as absolute paths (custom sudo scripts, typically ``*.sh``) are verified
-on the remote host with the read_file_metadata tool. Only scripts confirmed to
-exist are passed on to phase 3, which downloads them.
+Every sudoers file downloaded in phase 1 gets its own agent (no tools) that
+reads the file and extracts, for each command a rule grants, the escalation
+path (``user -> root``), the script the command ultimately runs and the sudo
+command that runs it. The extraction is then verified deterministically: the
+referenced scripts are probed on the remote host with the read_file_metadata
+tool and only those confirmed to exist are passed on to phase 3, which
+downloads them.
 """
 
 from __future__ import annotations
 
 import asyncio
 import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
-from pysudoers import Sudoers
 
-from ...reporting import load_phase_result, phase_json_path, render_analyze
+from ...reporting import load_phase_result, phase_json_path, render_analyze, save_phase_result
 from ..context import PipelineContext
-from ..phase import Phase
+from ..phase import AgentPhase, completion_status, run_batched
+from .audit import read_truncated
 from .download import batch_download
 
+ANALYZE_PROMPT = "analyze_sudoers"
+# Pure text extraction: the agent gets no tools at all.
+ANALYZE_TOOLS: frozenset[str] = frozenset()
+# The fields the agent extracts, and the full contract every item is reduced to
+# (plus ``config``, attached by the phase).
+EXTRACTED_FIELDS = ("escalation_path", "script_path", "command")
+ESCALATION_FIELDS = ("rule", *EXTRACTED_FIELDS)
 MISSING_ON_REMOTE = "does not exist on remote host (read_file_metadata returned nothing)"
+NON_ABSOLUTE_SCRIPT = "is not an absolute path — cannot be verified or downloaded"
+SUDOERS_ITSELF = "sudoers configuration file itself — already downloaded in phase 1"
+
+Target = tuple[str, Path]  # (remote sudoers path, local copy)
 
 
-def _command_script_paths(parsed: Sudoers, command: str, scripts: dict[str, None], dir_specs: dict[str, None]) -> None:
-    """Collect the absolute-path command(s) behind one rule command string.
+def normalize_escalations(items: Sequence[Any], config: str) -> list[dict[str, str]]:
+    """Keep the contract fields of the LLM-extracted escalation items of one sudoers file.
 
-    The first whitespace-separated token is the command (any remainder is fixed
-    arguments); Cmnd_Alias references are expanded through ``resolve_command``
-    so alias members are inspected as well. Absolute paths are kept as scripts;
-    a path ending in ``/`` is a sudoers directory specification (run anything
-    inside it) and is recorded separately since there is no single file to
-    verify or download.
+    Non-objects, items whose extracted fields are all empty and exact
+    duplicates are dropped; ``config`` (the sudoers file the items come from)
+    is attached to every item kept.
     """
-    text = command.strip()
-    if not text:
-        return
-    token = text.split()[0]
-    for member in parsed.resolve_command(token):
-        member_text = member.strip()
-        if not member_text:
+    result: list[dict[str, str]] = []
+    seen: set[tuple[str, ...]] = set()
+    for item in items:
+        source = item if isinstance(item, dict) else {}
+        entry = {field: str(source.get(field) or "").strip() for field in ESCALATION_FIELDS}
+        key = tuple(entry.values())
+        if not any(entry[field] for field in EXTRACTED_FIELDS) or key in seen:
             continue
-        first = member_text.split()[0]
-        if not first.startswith("/"):
-            continue
-        if first.endswith("/"):
-            dir_specs.setdefault(first, None)
-        else:
-            scripts.setdefault(first, None)
+        seen.add(key)
+        result.append({"config": config, **entry})
+    return result
 
 
-def parse_sudoers_file(local_path: Path) -> tuple[list[dict[str, Any]], set[str], set[str]]:
-    """Parse one downloaded sudoers file with pysudoers.
+def index_escalations(
+    escalations: Sequence[dict[str, Any]], resolved: dict[str, str] | None = None
+) -> dict[str, list[dict[str, Any]]]:
+    """Group escalation items by the script they run: download path -> items.
 
-    Returns ``(rule entries, referenced script paths, directory specifications)``.
-    A rule entry is ``{"rule": reconstructed rule text, "paths": [scripts]}``.
-    Raises when pysudoers cannot parse the file (non-ascii content, bad syntax).
-    """
-    parsed = Sudoers(local_path)
-    entries: list[dict[str, Any]] = []
-    scripts: dict[str, None] = {}
-    dir_specs: dict[str, None] = {}
-    for rule in parsed.rules:
-        if not rule:  # pysudoers appends {} for include lines it ignores
-            continue
-        users = ",".join(rule.get("users", []))
-        hosts = ",".join(rule.get("hosts", []))
-        cmd_parts: list[str] = []
-        rule_scripts: dict[str, None] = {}
-        for cmd in rule.get("commands", []):
-            command = str(cmd.get("command", "")).strip()
-            runas = ",".join(cmd.get("run_as", []))
-            cmd_parts.append(f"({runas}) {command}" if runas else command)
-            _command_script_paths(parsed, command, rule_scripts, dir_specs)
-        entries.append({"rule": f"{users} {hosts} = " + " , ".join(cmd_parts), "paths": list(rule_scripts)})
-        scripts.update(rule_scripts)
-    return entries, set(scripts), set(dir_specs)
-
-
-def build_script_rules(
-    per_file: dict[str, list[dict[str, Any]]], resolved: dict[str, str] | None = None
-) -> dict[str, list[str]]:
-    """Map each referenced script path -> the sudoers rules that mention it.
-
-    ``resolved`` maps symlink paths to their actual paths, so rules about a
+    ``resolved`` maps symlink paths to their actual paths, so items about a
     link are also visible under the actual path that later phases download.
+    Items without a script path are not indexed.
     """
-    rules: dict[str, list[str]] = {}
-    for entries in per_file.values():
-        for entry in entries:
-            for script in entry.get("paths", []):
-                key = (resolved or {}).get(script, script)
-                rules.setdefault(key, []).append(entry["rule"])
-    return rules
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in escalations:
+        script = str(item.get("script_path") or "")
+        if script:
+            grouped.setdefault((resolved or {}).get(script, script), []).append(item)
+    return grouped
 
 
-# --- remote script verification --------------------------------------------------------------
+# --- remote script verification ----------------------------------------------------------------
 
 
 def _metadata_field(info: str, name: str) -> str:
@@ -202,16 +181,20 @@ async def collect_script_metadata(
     return metadata, dropped, resolved
 
 
-class AnalyzePhase(Phase):
+# --- the phase ----------------------------------------------------------------------------------
+
+
+class AnalyzePhase(AgentPhase):
     phase_id = 2
     title = "Analyze"
 
     async def execute(self) -> tuple[dict[str, Any], str]:
         ctx = self.ctx
         sudoers_files = ctx.sudoers_files
+        ctx.state.escalations = []
 
         # Sudoers files are usually downloaded during phase 1; only the ones
-        # still missing are fetched now, so the analysis works on local copies.
+        # still missing are fetched now, so the agents work on local copies.
         missing = [path for path in sudoers_files if path not in ctx.downloaded]
         if missing:
             logger.info(f"{self.tag} downloading {len(missing)} missing sudoers file(s) before analysis")
@@ -224,49 +207,129 @@ class AnalyzePhase(Phase):
             if path not in ctx.downloaded:
                 ctx.state.add_error(f"analyze skipped for {path}: no downloaded local copy")
 
-        logger.info(f"{self.tag} analyzing {len(to_analyze)} sudoers file(s) locally with pysudoers (no LLM)")
-
-        per_file: dict[str, list[dict[str, Any]]] = {path: [] for path in sudoers_files}
-        script_paths: set[str] = set()
-        dropped: dict[str, str] = {}
-        for path, local_path in sorted(to_analyze.items()):
+        targets = sorted(to_analyze.items())
+        failed = 0
+        if targets:
             try:
-                entries, found_scripts, dir_specs = parse_sudoers_file(local_path)
-            except Exception as exc:  # noqa: BLE001 - one unparsable file must not kill the phase
-                ctx.state.add_error(f"pysudoers failed to parse {path}: {exc}")
-                continue
-            per_file[path] = entries
-            script_paths.update(found_scripts)
-            for spec in dir_specs:
-                dropped[spec] = "sudoers directory specification — no single file to verify or download"
-        script_paths.difference_update(sudoers_files)
+                failed = await self._run_analysis(targets)
+            except Exception as exc:  # noqa: BLE001 - the items extracted so far are still worth reporting
+                ctx.state.add_error(f"analyze phase failed: {exc}")
+                failed += 1
 
-        # Only probe referenced scripts here; the ones confirmed to exist on the remote host go to phase 3.
+        # Verify every referenced script on the remote host; only the ones confirmed to exist go to phase 3.
+        escalations = ctx.state.escalations
+        script_paths = {item["script_path"] for item in escalations if item["script_path"].startswith("/")}
+        script_paths.difference_update(sudoers_files)
         metadata, missing_on_remote, resolved = await collect_script_metadata(ctx, script_paths)
-        dropped.update(missing_on_remote)
+        dropped = dict(missing_on_remote)
+        for item in escalations:
+            script = item["script_path"]
+            if script in sudoers_files:
+                dropped.setdefault(script, SUDOERS_ITSELF)
+            elif script and not script.startswith("/"):
+                dropped.setdefault(script, NON_ABSOLUTE_SCRIPT)
         ctx.script_paths = set(metadata)
-        ctx.script_rules = build_script_rules(per_file, resolved)
+        ctx.script_escalations = index_escalations(escalations, resolved)
+        ctx.script_rules = {path: [item["rule"] for item in items] for path, items in ctx.script_escalations.items()}
         ctx.script_metadata = dict(metadata)
         logger.info(
-            f"{self.tag} found {len(script_paths)} referenced script path(s), "
+            f"{self.tag} extracted {len(escalations)} escalation item(s) from {len(targets)} sudoers file(s); "
+            f"{len(ctx.script_escalations)} referenced script(s), "
             f"{len(ctx.script_paths)} confirmed present and passed to phase 3"
         )
-        return (
-            {
-                "per_file": per_file,
-                "script_paths": sorted(ctx.script_paths),
-                "script_rules": ctx.script_rules,
-                "metadata": metadata,
-                "dropped": dropped,
-            },
-            render_analyze(per_file, sorted(ctx.script_paths), metadata, dropped),
+
+        files_analyzed = [remote for remote, _ in targets]
+        data = self._result(files_analyzed, sorted(ctx.script_paths), metadata, dropped, resolved)
+        return data, self._render(data, self._progress(files_analyzed, len(targets), failed, final=True))
+
+    async def _run_analysis(self, targets: list[Target]) -> int:
+        """Run one analysis agent per sudoers file, saving after every batch; returns the number of failures."""
+        ctx = self.ctx
+        files_analyzed: list[str] = []
+        logger.info(
+            f"{self.tag} analyzing {len(targets)} sudoers file(s) with one agent each "
+            f"(up to {ctx.config.agent_concurrency} concurrent)"
         )
+
+        async def analyze_one(target: Target) -> None:
+            remote_path, local_path = target
+            items = await self.ask_agent(
+                ANALYZE_PROMPT,
+                agent_name=f"analyze[{remote_path}]",
+                allowed_tools=ANALYZE_TOOLS,
+                path=remote_path,
+                local_path=str(local_path),
+                content=read_truncated(local_path),
+            )
+            if not items:
+                logger.warning(f"{self.tag} {remote_path}: no escalation item extracted")
+            ctx.state.escalations.extend(normalize_escalations(items, remote_path))
+
+        def after_batch(batch: Sequence[Target], is_final: bool, failed: int) -> None:
+            files_analyzed.extend(remote for remote, _ in batch)
+            self._persist(self._result(files_analyzed, [], {}, {}, {}), len(targets), failed)
+
+        return await run_batched(
+            targets,
+            analyze_one,
+            batch_size=ctx.config.agent_concurrency,
+            on_failure=lambda target, exc: ctx.state.add_error(f"analyze agent failed for {target[0]}: {exc}"),
+            after_batch=after_batch,
+        )
+
+    def _result(
+        self,
+        files_analyzed: Sequence[str],
+        script_paths: list[str],
+        metadata: dict[str, str],
+        dropped: dict[str, str],
+        resolved: dict[str, str],
+    ) -> dict[str, Any]:
+        """The agent2.json payload for the escalation items extracted so far."""
+        escalations = self.ctx.state.escalations
+        grouped = index_escalations(escalations, resolved)
+        return {
+            "escalations": escalations,
+            "files_analyzed": sorted(files_analyzed),
+            "script_paths": script_paths,
+            "script_rules": {path: [item["rule"] for item in items] for path, items in grouped.items()},
+            "metadata": metadata,
+            "dropped": dropped,
+            "resolved": resolved,
+        }
+
+    def _progress(self, files_analyzed: Sequence[str], total: int, failed: int, *, final: bool) -> str:
+        return f"{len(files_analyzed)}/{total} 文件已分析{completion_status(final=final, failed=failed)}"
+
+    def _render(self, data: dict[str, Any], progress: str) -> str:
+        return render_analyze(
+            data["escalations"],
+            data["files_analyzed"],
+            data["script_paths"],
+            data["metadata"],
+            data["dropped"],
+            data["resolved"],
+            progress,
+        )
+
+    def _persist(self, data: dict[str, Any], total: int, failed: int) -> None:
+        """Write agent2.json / agent2.md for the items extracted so far.
+
+        A partial save never claims completion: the phase is only done once
+        every referenced script has been verified, and that final result is
+        written by :meth:`Phase.run`.
+        """
+        progress = self._progress(data["files_analyzed"], total, failed, final=False)
+        save_phase_result(
+            self.output_dir, self.phase_id, self.title, data, self._render(data, progress), self.ctx.config.model
+        )
+        logger.info(f"{self.tag} progress flushed — {progress}")
 
     def load_saved(self, tolerant: bool = False) -> None:
         """Restore the phase-2 result from agent2.json (used when resuming at phase 3+).
 
         With ``tolerant`` (audit/judge resume) a missing or empty result only
-        logs a warning and leaves the script rules/metadata empty.
+        logs a warning and leaves the escalation data empty.
         """
         ctx = self.ctx
         result = load_phase_result(self.output_dir, 2)
@@ -281,10 +344,21 @@ class AnalyzePhase(Phase):
                 f"{phase_json_path(self.output_dir, 2).name} not found (or empty) in {self.output_dir}; "
                 "run the pipeline with -s 2 first"
             )
+        escalations = [item for item in result.get("escalations") or [] if isinstance(item, dict)]
+        resolved = {str(link): str(real) for link, real in (result.get("resolved") or {}).items()}
+        rules = result.get("script_rules")
+        ctx.state.escalations = escalations
         ctx.script_paths = set(result["script_paths"])
-        ctx.script_rules = result.get("script_rules") or build_script_rules(result.get("per_file", {}))
+        ctx.script_escalations = index_escalations(escalations, resolved)
+        # Older agent2.json files carry no escalation items: keep their plain rule list.
+        ctx.script_rules = (
+            {str(path): [str(rule) for rule in items] for path, items in rules.items()}
+            if isinstance(rules, dict)
+            else {path: [item.get("rule", "") for item in items] for path, items in ctx.script_escalations.items()}
+        )
         ctx.script_metadata = dict(result.get("metadata", {}))
         logger.info(
-            f"{self.tag} skipping phase 2: loaded {len(ctx.script_paths)} script path(s), "
-            f"{len(ctx.script_rules)} rule mapping(s), {len(ctx.script_metadata)} metadata entrie(s) from agent2.json"
+            f"{self.tag} skipping phase 2: loaded {len(escalations)} escalation item(s), "
+            f"{len(ctx.script_paths)} script path(s), {len(ctx.script_rules)} rule mapping(s), "
+            f"{len(ctx.script_metadata)} metadata entry(s) from agent2.json"
         )

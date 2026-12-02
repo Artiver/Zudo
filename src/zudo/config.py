@@ -15,7 +15,7 @@ DEFAULT_MODEL = "gpt-4o"
 DEFAULT_MAX_ITERATIONS = 30
 
 # Agents that have a prompt; the YAML holds ``<name>_system`` and ``<name>_user`` for each.
-AGENT_PROMPTS = ("audit_script", "judge")
+AGENT_PROMPTS = ("analyze_sudoers", "audit_script", "judge")
 
 
 @dataclass(frozen=True)

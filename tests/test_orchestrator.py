@@ -157,3 +157,21 @@ def test_agent_phase_renders_prompt_and_extracts_json(tmp_path: Path) -> None:
     assert agent.seen["user_prompt"] == "judge /opt/a.sh with - alice ALL = /opt/a.sh / Owner: root:root"
     assert agent.seen["agent_name"] == "j"
     assert [tool["function"]["name"] for tool in agent.seen["allowed_tools"]] == ["namei"]  # type: ignore[index]
+
+
+def test_script_context_prefers_the_phase2_escalation_items(tmp_path: Path) -> None:
+    phase = JudgePhase(_context(tmp_path, None, {}), None)  # type: ignore[arg-type]
+    ctx = phase.ctx
+    ctx.script_rules["/opt/a.sh"] = ["alice ALL=(root) /opt/a.sh"]
+    ctx.script_metadata["/opt/a.sh"] = "Owner: root:root"
+    assert phase.script_context("/opt/a.sh") == ("- alice ALL=(root) /opt/a.sh", "Owner: root:root")
+
+    ctx.script_escalations["/opt/a.sh"] = [
+        {"rule": "alice ALL=(root) /opt/a.sh", "escalation_path": "alice -> root", "command": "sudo /opt/a.sh"},
+        {"rule": "", "escalation_path": "", "command": ""},
+    ]
+    assert phase.script_context("/opt/a.sh") == (
+        "- `alice ALL=(root) /opt/a.sh`\n  提权路径：alice -> root；执行命令：`sudo /opt/a.sh`\n"
+        "- `（规则文本缺失）`\n  提权路径：?；执行命令：`?`",
+        "Owner: root:root",
+    )

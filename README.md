@@ -4,17 +4,29 @@
 
 ## 工作流程
 
-管道共 5 个阶段，前 3 个阶段是确定性的（不调用大模型），后 2 个阶段由 Agent 驱动：
+管道共 5 个阶段，阶段 1、3 是确定性的（不调用大模型），阶段 2、4、5 由 Agent 驱动：
 
 | 阶段 | 名称 | 做什么 | 产物 |
 |---|---|---|---|
 | 1 | Discovery | 从 `/etc/sudoers` 和 `/etc/sudoers.d` 出发，解析 `#include` / `#includedir` / `@include` / `@includedir` 指令递归下载全部 sudoers 配置 | `agent1.json` / `agent1.md` |
-| 2 | Analyze | 用 [pysudoers](https://pypi.org/project/pysudoers/) 解析每份配置，提取规则引用的绝对路径脚本，在远端用 `read_file_metadata` 确认其存在（解析符号链接、剔除目录） | `agent2.json` / `agent2.md` |
+| 2 | Analyze | 每份配置一个 Agent（不带工具），逐条规则提取提权路径、提权脚本与执行命令（见下表）；随后在远端用 `read_file_metadata` 确认脚本存在（解析符号链接、剔除目录） | `agent2.json` / `agent2.md` |
 | 3 | Download | 以 root 把目标脚本镜像到 `/tmp/zudo/<原路径>`，一次 scp 拉回本地，随后清理远端暂存目录 | `agent3.json` / `agent3.md` |
-| 4 | Audit | 每个下载的 `*.sh` / `*.py` 脚本一个 Agent，结合引用它的 sudoers 规则和文件元数据分析提权风险，输出结构化发现（含 POC） | `agent4.json` / `agent4.md` / `audit_report.json` |
+| 4 | Audit | 每个下载的 `*.sh` / `*.py` 脚本一个 Agent，结合引用它的 sudoers 规则（含提权路径与执行命令）和文件元数据分析提权风险，输出结构化发现（含 POC） | `agent4.json` / `agent4.md` / `audit_report.json` |
 | 5 | Judge | 每个有发现的文件一个 Agent，用只读工具在真实主机上验证 POC 的前置条件和调用链，给出 `confirmed` / `refuted` / `uncertain` 判定 | `agent5.json` / `agent5.md` / `judge_report.json` |
 
 每次运行结束还会写一份汇总 `manifest.json`（下载文件清单及 SHA-256、全部发现、错误）。
+
+### 阶段 2 的提权项
+
+阶段 2 对每条被授权的命令输出一个提权项（`agent2.json` 的 `escalations` 数组）。例如规则 `user ALL=(root) NOPASSWD: /bin/bash /opt/a/b.sh *` 解读为：
+
+| 字段 | 含义 | 示例 |
+|---|---|---|
+| `escalation_path` | 提权路径：授权用户 -> 目标身份（别名已展开，省略括号时目标为 root） | `user -> root` |
+| `script_path` | 提权脚本：该命令实际执行、决定其行为的文件。命令是「解释器 + 脚本」时取脚本本身而不是解释器；命令不是单个具体文件（`ALL`、通配符、目录规格等）时为空字符串 | `/opt/a/b.sh` |
+| `command` | 执行命令：授权用户实际敲入的命令，去掉 `NOPASSWD:` 标签与通配符 | `sudo /bin/bash /opt/a/b.sh` |
+
+每个提权项还带有 `rule`（原样的规则文本）和 `config`（所在的 sudoers 文件）两个溯源字段；`script_path` 非空且在远端确认存在的脚本进入阶段 3 下载，并连同其提权项一起作为阶段 4、5 的提示词上下文。
 
 ## 安装
 
@@ -57,7 +69,7 @@ uv run zudo -d ./sudo_backup -s 4
 | `-s` | 运行的阶段 | 是否需要 SSH |
 |---|---|---|
 | 1（默认） | 1 → 5 全部 | 是 |
-| 2 / 3 | 从指定阶段跑到 5 | 是 |
+| 2 / 3 | 从指定阶段跑到 5（`-s 2` 会重新调用大模型分析全部 sudoers 文件） | 是 |
 | 4 | **仅审计**（Judge 需要访问真实主机，故不运行） | 否 |
 | 5 | 仅判定（从 `agent4.json` 读取审计发现） | 是 |
 
@@ -80,7 +92,7 @@ uv run zudo -d ./sudo_backup -s 4
 src/zudo/
 ├── cli.py                 # 命令行：参数解析、建立 SSH 连接、输出最终摘要
 ├── config.py              # AgentConfig（环境变量）与 load_prompts（YAML）
-├── prompts/prompts.yaml   # audit_script / judge 两个 Agent 的 system / user 提示词
+├── prompts/prompts.yaml   # analyze_sudoers / audit_script / judge 三个 Agent 的 system / user 提示词
 ├── ssh.py                 # AsyncSSH：密码登录、SOCKS5 代理、su 提权、scp、断线重连
 ├── llm/                   # 与大模型相关的一切
 │   ├── client.py          #   AsyncOpenAI 客户端（忽略系统代理）

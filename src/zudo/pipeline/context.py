@@ -17,11 +17,13 @@ from ..ssh import AsyncSSH
 
 @dataclass
 class CollectionState:
-    """What a run collected: the downloaded files, the errors hit and the audit findings."""
+    """What a run collected: the downloaded files, the errors hit, the escalation items and the audit findings."""
 
     output_dir: Path
     files: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # Phase-2 escalation items: {config, rule, escalation_path, script_path, command} per granted command.
+    escalations: list[dict[str, Any]] = field(default_factory=list)
     audit_findings: list[dict[str, Any]] = field(default_factory=list)
 
     def add_file(self, remote_path: str, local_path: Path) -> dict[str, Any]:
@@ -57,9 +59,11 @@ class PipelineContext:
     sudoers_files: list[str] = field(default_factory=list)
     script_paths: set[str] = field(default_factory=set)
     downloaded: dict[str, Path] = field(default_factory=dict)
-    # Sudoers rules referencing each script and the script's metadata (phase 2),
-    # consumed by the audit and judge phases as prompt context.
+    # Sudoers rules / escalation items referencing each script and the script's
+    # metadata (phase 2), consumed by the audit and judge phases as prompt context.
+    # Both are keyed by the path phase 3 downloads (the actual path of a symlink).
     script_rules: dict[str, list[str]] = field(default_factory=dict)
+    script_escalations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     script_metadata: dict[str, str] = field(default_factory=dict)
 
     @property

@@ -2,7 +2,8 @@
 
 Phases:
   1. discovery  — deterministic (no LLM): parse include directives and download every sudoers config
-  2. analyze    — deterministic (no LLM): parse the copies with pysudoers, verify referenced scripts exist
+  2. analyze    — one LLM agent per sudoers file: escalation path, script and sudo command of every rule;
+                  the referenced scripts are then verified on the host (deterministic)
   3. download   — stage and download every confirmed script via one scp call
   4. audit      — one LLM agent per downloaded script, flag privilege escalation risks
   5. judge      — one LLM agent per audited file, verify each finding's PoC preconditions on the live host
@@ -61,7 +62,7 @@ class SudoCollectionPipeline:
         elif start <= 3:
             DiscoveryPhase(ctx).load_saved()
 
-        analyze = AnalyzePhase(ctx)
+        analyze = AnalyzePhase(ctx, agent)
         if start <= 2 and ctx.sudoers_files:
             await self._run_phase(completed, analyze)
         elif start == 3:

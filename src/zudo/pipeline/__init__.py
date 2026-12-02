@@ -1,4 +1,4 @@
-"""The pipeline: deterministic discovery, analysis and download followed by LLM-driven audit and judge."""
+"""The pipeline: deterministic discovery and download around the LLM-driven analyze, audit and judge phases."""
 
 from .context import CollectionState, PipelineContext
 from .orchestrator import SudoCollectionPipeline, run_sudo_collection

@@ -1,9 +1,59 @@
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
+
 import pytest
 
+from zudo.config import AgentConfig
 from zudo.llm.extract import extract_json_array, extract_json_objects
+from zudo.llm.runner import AgentRunner
 from zudo.llm.tools import TOOL_NAMES, TOOLS, parse_arguments, tools_by_name
+
+
+class _Message:
+    def __init__(self, content: str):
+        self.content = content
+        self.tool_calls = None
+
+    def model_dump(self, **_: bool) -> dict:
+        return {"role": "assistant", "content": self.content}
+
+
+class _FakeCompletions:
+    def __init__(self, reply: str):
+        self.reply = reply
+        self.requests: list[dict] = []
+
+    async def create(self, **request):
+        self.requests.append(request)
+        return SimpleNamespace(choices=[SimpleNamespace(message=_Message(self.reply))], usage=None)
+
+
+def _runner(reply: str = "[]") -> tuple[AgentRunner, _FakeCompletions]:
+    completions = _FakeCompletions(reply)
+    return AgentRunner(
+        SimpleNamespace(chat=SimpleNamespace(completions=completions)), AgentConfig(api_key="k"), None
+    ), completions  # type: ignore[arg-type]
+
+
+def test_agent_runner_sends_no_tool_parameters_when_no_tools_are_allowed() -> None:
+    # The API rejects an empty tool list, so a tool-less agent (phase 2) must not send one.
+    runner, completions = _runner()
+    result = asyncio.run(runner.run(agent_name="a", system_prompt="s", user_prompt="u", allowed_tools=[]))
+    assert result == "[]"
+    request = completions.requests[0]
+    assert set(request) == {"model", "messages"}  # no "tools" / "tool_choice"
+    assert request["model"] == "gpt-4o"
+    assert request["messages"][:2] == [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+
+
+def test_agent_runner_sends_the_allowed_tools_with_auto_choice() -> None:
+    runner, completions = _runner()
+    asyncio.run(runner.run(agent_name="a", system_prompt="s", user_prompt="u", allowed_tools=tools_by_name({"namei"})))
+    request = completions.requests[0]
+    assert [tool["function"]["name"] for tool in request["tools"]] == ["namei"]
+    assert request["tool_choice"] == "auto"
 
 
 @pytest.mark.parametrize(
