@@ -225,7 +225,7 @@ class AgentTools:
         return await self._run(cmd)
 
     async def namei(self, path: str) -> str:
-        return await self._run(f"namei -l {shlex.quote(path)}")
+        return await self._run(f"namei -l {shlex.quote(path)} || true")
 
     def _local_path(self, path: str) -> Path:
         """Resolve ``path`` inside the output directory, refusing escapes outside it."""
