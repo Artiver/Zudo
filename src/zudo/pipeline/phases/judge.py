@@ -74,7 +74,7 @@ class JudgePhase(AgentPhase):
     title = "Judge"
 
     def load_saved(self) -> None:
-        """Recover the phase-4 findings from agent4.json (resume with -s 5)."""
+        """Recover the phase-4 findings from agent4.json (resume with -s 5), together with the phase's token usage."""
         data = load_phase_result(self.output_dir, 4)
         findings = data.get("findings") if data else None
         if not findings:
@@ -82,6 +82,7 @@ class JudgePhase(AgentPhase):
                 f"no phase-4 findings found in {phase_json_path(self.output_dir, 4).name}; run the audit phase first"
             )
         self.ctx.state.audit_findings = findings
+        self.ctx.state.usage.restore(4, data.get("usage"))
         logger.info(f"{self.tag} recovered {len(findings)} finding(s) from agent4.json")
 
     async def execute(self) -> tuple[dict[str, Any], str] | None:

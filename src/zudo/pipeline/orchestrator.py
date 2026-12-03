@@ -94,6 +94,7 @@ class SudoCollectionPipeline:
                 "start_phase": start,
                 "phase_artifacts": {str(phase): str(md_path) for phase, md_path in sorted(completed.items())},
                 "audit_findings_count": len(ctx.state.audit_findings),
+                "usage": ctx.state.usage.summary(),
             },
         )
         return ctx.state

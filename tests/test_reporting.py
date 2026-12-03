@@ -36,9 +36,32 @@ def test_save_and_load_phase_result_round_trip(tmp_path: Path) -> None:
     md = md_path.read_text(encoding="utf-8")
     assert md.startswith("# Agent 4 · Audit")
     assert "- 模型：m1" in md
+    assert "Token 用量" not in md  # the header only shows the usage of the LLM-driven phases
     assert md.rstrip().endswith("body text")
 
     assert load_phase_result(tmp_path, 5) is None
+
+
+def test_phase_result_header_shows_the_token_usage_of_llm_phases(tmp_path: Path) -> None:
+    usage = {
+        "api_calls": 3,
+        "api_calls_without_usage": 1,
+        "prompt_tokens": 12345,
+        "completion_tokens": 678,
+        "total_tokens": 13023,
+        "cached_tokens": 4096,
+        "reasoning_tokens": 0,
+        "agents": {"audit[/a.sh]": {}, "audit[/b.sh]": {}},
+    }
+    md_path = save_phase_result(tmp_path, 4, "Audit", {"findings": [], "usage": usage}, "body text\n", "m")
+
+    md = md_path.read_text(encoding="utf-8")
+    header = (
+        "- Token 用量：prompt=12,345，completion=678，total=13,023"
+        "（3 次请求，2 个 Agent；缓存命中 4,096；1 次请求未返回用量）"
+    )
+    assert header in md
+    assert md.index("- 模型：m") < md.index("- Token 用量") < md.index("body text")  # a header line, after the model
 
 
 def test_load_phase_result_rejects_corrupted_file(tmp_path: Path) -> None:

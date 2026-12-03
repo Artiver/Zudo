@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from zudo.config import AgentConfig
+from zudo.llm.usage import TokenUsage
 from zudo.pipeline.context import CollectionState, PipelineContext
 from zudo.pipeline.phases.analyze import (
     MISSING_ON_REMOTE,
@@ -129,14 +130,17 @@ def test_collect_script_metadata_classifies_paths() -> None:
 
 
 class _FakeAgent:
-    """Stands in for AgentRunner: records every prompt and replies (or raises) per agent name."""
+    """Stands in for AgentRunner: records every prompt, reports the given usage blocks and replies (or raises)."""
 
-    def __init__(self, replies: dict[str, str | Exception]):
+    def __init__(self, replies: dict[str, str | Exception], usage: dict[str, list[object | None]] | None = None):
         self.replies = replies
+        self.usage = usage or {}
         self.seen: list[dict[str, object]] = []
 
     async def run(self, **kwargs):
         self.seen.append(kwargs)
+        for block in self.usage.get(kwargs["agent_name"], []):
+            kwargs["on_usage"](block)
         reply = self.replies.get(kwargs["agent_name"], "[]")
         if isinstance(reply, Exception):
             raise reply
@@ -248,6 +252,26 @@ def test_analyze_phase_run_saves_agent2_artifacts(tmp_path: Path) -> None:
     assert "（无授权规则或分析失败）" in md_path.read_text(encoding="utf-8")
 
 
+def test_analyze_phase_records_token_usage_in_its_artifacts(tmp_path: Path, usage_block) -> None:
+    local = _write_sudoers(tmp_path, "/etc/sudoers", "Defaults env_reset\n")
+    ctx = _context(tmp_path, _FakeTools({}, {}))
+    ctx.sudoers_files = ["/etc/sudoers"]
+    ctx.downloaded["/etc/sudoers"] = local
+    agent = _FakeAgent({}, usage={"analyze[/etc/sudoers]": [usage_block(1234, 56), None]})
+
+    md_path = asyncio.run(AnalyzePhase(ctx, agent).run())  # type: ignore[arg-type]
+
+    totals = TokenUsage(
+        api_calls=2, api_calls_without_usage=1, prompt_tokens=1234, completion_tokens=56, total_tokens=1290
+    ).as_dict()
+    data = load_phase_result(tmp_path, 2)
+    assert data is not None and data["usage"] == {**totals, "agents": {"analyze[/etc/sudoers]": totals}}
+    assert ctx.state.usage.summary()["phases"] == {"2": {**totals, "restored": False}}
+    # The Markdown header shows the same numbers.
+    header = "- Token 用量：prompt=1,234，completion=56，total=1,290（2 次请求，1 个 Agent；1 次请求未返回用量）"
+    assert header in md_path.read_text(encoding="utf-8")
+
+
 def test_analyze_phase_keeps_going_when_one_agent_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     first = _write_sudoers(tmp_path, "/etc/sudoers", "user ALL=(root) /opt/a/b.sh\n")
     second = _write_sudoers(tmp_path, "/etc/sudoers.d/ops", "ops ALL=(root) /bin/bash\n")
@@ -286,6 +310,13 @@ def test_analyze_phase_keeps_going_when_one_agent_fails(tmp_path: Path, monkeypa
 
 def test_analyze_phase_load_saved_restores_escalations(tmp_path: Path) -> None:
     item = {**ESCALATION, "config": "/etc/sudoers"}
+    usage = {
+        "api_calls": 1,
+        "prompt_tokens": 800,
+        "completion_tokens": 40,
+        "total_tokens": 840,
+        "agents": {"analyze[/etc/sudoers]": {"api_calls": 1, "prompt_tokens": 800}},
+    }
     save_phase_result(
         tmp_path,
         2,
@@ -297,6 +328,7 @@ def test_analyze_phase_load_saved_restores_escalations(tmp_path: Path) -> None:
             "script_rules": {"/opt/real.sh": [item["rule"]]},
             "metadata": {"/opt/real.sh": "Owner: root:root"},
             "resolved": {"/opt/a/b.sh": "/opt/real.sh"},
+            "usage": usage,
         },
         "x",
     )
@@ -307,6 +339,12 @@ def test_analyze_phase_load_saved_restores_escalations(tmp_path: Path) -> None:
     assert ctx.script_escalations == {"/opt/real.sh": [item]}  # the saved symlink mapping is applied
     assert ctx.script_rules == {"/opt/real.sh": [item["rule"]]}
     assert ctx.script_metadata == {"/opt/real.sh": "Owner: root:root"}
+    # The tokens spent by the earlier run are back in the ledger, flagged as restored.
+    assert ctx.state.usage.phase_dict(2) == {
+        **TokenUsage(api_calls=1, prompt_tokens=800, completion_tokens=40, total_tokens=840).as_dict(),
+        "agents": {"analyze[/etc/sudoers]": TokenUsage(api_calls=1, prompt_tokens=800).as_dict()},
+    }
+    assert ctx.state.usage.summary()["phases"]["2"]["restored"] is True
 
 
 def test_analyze_phase_load_saved_accepts_results_from_before_the_llm_phase(tmp_path: Path) -> None:

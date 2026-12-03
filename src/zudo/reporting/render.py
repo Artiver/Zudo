@@ -34,9 +34,43 @@ def _render_body(template_name: str, **kwargs: Any) -> str:
     return _render(template_name, **kwargs).rstrip("\n")
 
 
-def render_phase_header(phase: int, title: str, generated_at: str, model: str, body: str) -> str:
-    """The agent{n}.md document: a header followed by the phase ``body``."""
-    return _render("phase_header.md.mako", phase=phase, title=title, generated_at=generated_at, model=model, body=body)
+def render_phase_header(
+    phase: int, title: str, generated_at: str, model: str, body: str, usage: dict[str, Any] | None = None
+) -> str:
+    """The agent{n}.md document: a header followed by the phase ``body``.
+
+    ``usage`` (the token usage of an LLM-driven phase) adds a usage line to the header.
+    """
+    return _render(
+        "phase_header.md.mako",
+        phase=phase,
+        title=title,
+        generated_at=generated_at,
+        model=model,
+        body=body,
+        usage_line=_format_usage(usage),
+    )
+
+
+def _format_usage(usage: dict[str, Any] | None) -> str:
+    """The token usage of an LLM-driven phase for the agent{n}.md header; ``""`` when there is nothing to show."""
+    if not usage:
+        return ""
+
+    def count(name: str) -> int:
+        return int(usage.get(name) or 0)
+
+    notes = [f"{count('api_calls')} 次请求，{len(usage.get('agents') or {})} 个 Agent"]
+    if count("cached_tokens"):
+        notes.append(f"缓存命中 {count('cached_tokens'):,}")
+    if count("reasoning_tokens"):
+        notes.append(f"推理 {count('reasoning_tokens'):,}")
+    if count("api_calls_without_usage"):
+        notes.append(f"{count('api_calls_without_usage')} 次请求未返回用量")
+    return (
+        f"prompt={count('prompt_tokens'):,}，completion={count('completion_tokens'):,}，"
+        f"total={count('total_tokens'):,}（{'；'.join(notes)}）"
+    )
 
 
 def render_discovery(sudoers_files: list[str], errors: list[str], pysudoers: dict[str, str] | None = None) -> str:

@@ -14,7 +14,7 @@
 | 4 | Audit | 每个下载的 `*.sh` / `*.py` 脚本一个 Agent，结合引用它的 sudoers 规则（含提权路径与执行命令）和文件元数据分析提权风险，输出结构化发现（含 POC） | `agent4.json` / `agent4.md` / `audit_report.json` |
 | 5 | Judge | 每个有发现的文件一个 Agent，用只读工具在真实主机上验证 POC 的前置条件和调用链，给出 `confirmed` / `refuted` / `uncertain` 判定 | `agent5.json` / `agent5.md` / `judge_report.json` |
 
-每次运行结束还会写一份汇总 `manifest.json`（下载文件清单及 SHA-256、全部发现、错误）。
+每次运行结束还会写一份汇总 `manifest.json`（下载文件清单及 SHA-256、全部发现、错误、各阶段 Token 用量）。
 
 ### 阶段 2 的提权项
 
@@ -27,6 +27,25 @@
 | `command` | 执行命令：授权用户实际敲入的命令，去掉 `NOPASSWD:` 标签与通配符 | `sudo /bin/bash /opt/a/b.sh` |
 
 每个提权项还带有 `rule`（原样的规则文本）和 `config`（所在的 sudoers 文件）两个溯源字段；`script_path` 非空且在远端确认存在的脚本进入阶段 3 下载，并连同其提权项一起作为阶段 4、5 的提示词上下文。
+
+### Token 用量统计
+
+阶段 2、4、5 每一次大模型请求返回的 `usage` 都会被累加，并写入该阶段的 JSON：
+
+- 阶段 2 / 4 / 5 的 `agent{n}.json`，以及 `audit_report.json` / `judge_report.json`，都带有 `usage` 对象：阶段合计（`api_calls`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`、`reasoning_tokens`）和按 Agent 的明细 `agents`。
+- `manifest.json` 的 `usage` 汇总各阶段合计（`phases`，键为阶段号）与总计（`total`），不含按 Agent 的明细。
+- `agent{n}.md` 头部会多一行「Token 用量」，数字与 JSON 一致；运行结束的控制台也会打印 `Tokens: analyze=… audit=… judge=…; total=…`。
+
+几点说明：
+
+| 字段 / 情况 | 含义 |
+|---|---|
+| `cached_tokens` / `reasoning_tokens` | 分别是 `prompt_tokens` / `completion_tokens` 的子集（缓存命中、推理消耗），接口未报告时为 0 |
+| `api_calls_without_usage` | 未返回用量的请求数；大于 0 时各合计只是下限 |
+| Agent 中途失败 | 失败前已完成请求的用量照常计入 |
+| 续跑（`-s N`） | 被跳过的阶段从输出目录里已有的 `agent{n}.json` 读回用量，并在 `manifest.json` 中标记 `restored: true`；旧版本的产物没有 `usage`，该阶段不出现在汇总里 |
+
+阶段 1、3 不调用大模型，其产物中没有 `usage`。
 
 ## 安装
 
@@ -97,6 +116,7 @@ src/zudo/
 ├── llm/                   # 与大模型相关的一切
 │   ├── client.py          #   AsyncOpenAI 客户端（忽略系统代理）
 │   ├── runner.py          #   AgentRunner：通用的 tool-calling 对话循环
+│   ├── usage.py           #   TokenUsage / UsageLedger：按阶段、按 Agent 累加 Token 用量
 │   ├── tools.py           #   暴露给 Agent 的工具 schema 与执行
 │   └── extract.py         #   从回复中宽松提取 JSON
 ├── pipeline/              # 五阶段编排

@@ -11,13 +11,13 @@ from typing import Any
 from loguru import logger
 
 from ..config import AgentConfig
-from ..llm import AgentTools
+from ..llm import AgentTools, UsageLedger
 from ..ssh import AsyncSSH
 
 
 @dataclass
 class CollectionState:
-    """What a run collected: the downloaded files, the errors hit, the escalation items and the audit findings."""
+    """What a run collected: downloaded files, errors, escalation items, audit findings and the token usage."""
 
     output_dir: Path
     files: list[dict[str, Any]] = field(default_factory=list)
@@ -25,6 +25,8 @@ class CollectionState:
     # Phase-2 escalation items: {config, rule, escalation_path, script_path, command} per granted command.
     escalations: list[dict[str, Any]] = field(default_factory=list)
     audit_findings: list[dict[str, Any]] = field(default_factory=list)
+    # Token usage of the LLM-driven phases (2 / 4 / 5), recorded as the API responses arrive.
+    usage: UsageLedger = field(default_factory=UsageLedger)
 
     def add_file(self, remote_path: str, local_path: Path) -> dict[str, Any]:
         """Register a downloaded file with its size and SHA-256."""

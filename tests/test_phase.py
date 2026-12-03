@@ -1,11 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 
-from zudo.pipeline.phase import AUDIT_ONLY_PHASE, PHASE_COUNT, completion_status, run_batched
+from zudo.config import AgentConfig
+from zudo.llm.usage import TokenUsage
+from zudo.pipeline.context import CollectionState, PipelineContext
+from zudo.pipeline.phase import (
+    AUDIT_ONLY_PHASE,
+    LLM_PHASES,
+    PHASE_COUNT,
+    completion_status,
+    run_batched,
+)
+from zudo.pipeline.phases import AnalyzePhase, AuditPhase, DiscoveryPhase, JudgePhase
 
 
 def test_phase_constants() -> None:
@@ -94,3 +106,37 @@ def test_run_batched_treats_non_positive_batch_size_as_one(batch_size: int) -> N
         )
     )
     assert sizes == [1, 1]
+
+
+def _context(tmp_path: Path, start_phase: int) -> PipelineContext:
+    return PipelineContext(
+        ssh=None,
+        config=AgentConfig(api_key="k"),
+        state=CollectionState(output_dir=tmp_path),
+        tools=None,  # type: ignore[arg-type]
+        agent_semaphore=asyncio.Semaphore(1),
+        prompts={},
+        start_phase=start_phase,
+    )
+
+
+def test_llm_phases_cover_exactly_the_agent_phases() -> None:
+    # The CLI names the phases of the token summary with it; an agent phase missing there would log as a bare number.
+    assert sorted(LLM_PHASES) == sorted(phase.phase_id for phase in (AnalyzePhase, AuditPhase, JudgePhase))
+
+
+def test_agent_phase_flush_progress_writes_the_token_usage_into_every_artifact(tmp_path: Path, usage_block) -> None:
+    ctx = _context(tmp_path, start_phase=5)
+    ctx.state.usage.record(5, "judge[/a.sh]", usage_block(10, 2))
+    phase = JudgePhase(ctx, None)  # type: ignore[arg-type]
+
+    report = phase.flush_progress("judge_report.json", {"files_judged": ["/a.sh"]}, "body", "1/1 done")
+
+    totals = TokenUsage(api_calls=1, prompt_tokens=10, completion_tokens=2, total_tokens=12).as_dict()
+    usage = {**totals, "agents": {"judge[/a.sh]": totals}}
+    assert json.loads(report.read_text(encoding="utf-8"))["usage"] == usage
+    assert json.loads((tmp_path / "agent5.json").read_text(encoding="utf-8"))["usage"] == usage
+
+
+def test_deterministic_phases_add_no_fields_to_their_artifacts(tmp_path: Path) -> None:
+    assert DiscoveryPhase(_context(tmp_path, start_phase=1)).extra_fields() == {}

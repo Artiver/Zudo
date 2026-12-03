@@ -52,11 +52,22 @@ def output_dir(tmp_path: Path) -> Path:
     script = tmp_path / "zudo" / "opt" / "a.sh"
     script.parent.mkdir(parents=True)
     script.write_text("echo hi\n", encoding="utf-8")
+    usage = {
+        "api_calls": 2,
+        "prompt_tokens": 20,
+        "completion_tokens": 4,
+        "total_tokens": 24,
+        "agents": {"analyze[/etc/sudoers]": {"api_calls": 2, "prompt_tokens": 20}},
+    }
     saved = {
         1: {"sudoers_files": ["/etc/sudoers"], "downloaded": {}},
-        2: {"script_paths": ["/opt/a.sh"], "script_rules": {}, "metadata": {}, "per_file": {}},
+        2: {"script_paths": ["/opt/a.sh"], "script_rules": {}, "metadata": {}, "per_file": {}, "usage": usage},
         3: {"downloaded": {"/opt/a.sh": str(script)}},
-        4: {"findings": [{"severity": "high", "file": "/opt/a.sh"}], "files_audited": ["/opt/a.sh"]},
+        4: {
+            "findings": [{"severity": "high", "file": "/opt/a.sh"}],
+            "files_audited": ["/opt/a.sh"],
+            "usage": usage,
+        },
     }
     for phase, data in saved.items():
         (tmp_path / f"agent{phase}.json").write_text(json.dumps({"phase": phase, **data}), encoding="utf-8")
@@ -69,17 +80,22 @@ def run(output_dir: Path, start_phase: int) -> CollectionState:
 
 
 @pytest.mark.parametrize(
-    ("start_phase", "titles", "artifacts"),
+    ("start_phase", "titles", "artifacts", "restored_usage"),
     [
-        (1, ["Discovery", "Analyze", "Download", "Audit", "Judge"], ["1", "2", "3", "4", "5"]),
-        (2, ["Analyze", "Download", "Audit", "Judge"], ["2", "3", "4", "5"]),
-        (3, ["Download", "Audit", "Judge"], ["3", "4", "5"]),
-        (4, ["Audit"], ["4"]),  # audit only: fully local, judge needs the live host
-        (5, ["Judge"], ["5"]),
+        (1, ["Discovery", "Analyze", "Download", "Audit", "Judge"], ["1", "2", "3", "4", "5"], []),
+        (2, ["Analyze", "Download", "Audit", "Judge"], ["2", "3", "4", "5"], []),
+        (3, ["Download", "Audit", "Judge"], ["3", "4", "5"], ["2"]),
+        (4, ["Audit"], ["4"], ["2"]),  # audit only: fully local, judge needs the live host
+        (5, ["Judge"], ["5"], ["2", "4"]),
     ],
 )
 def test_phase_flow_per_start_phase(
-    output_dir: Path, recorder: Recorder, start_phase: int, titles: list[str], artifacts: list[str]
+    output_dir: Path,
+    recorder: Recorder,
+    start_phase: int,
+    titles: list[str],
+    artifacts: list[str],
+    restored_usage: list[str],
 ) -> None:
     state = run(output_dir, start_phase)
     assert recorder.calls == titles
@@ -87,6 +103,11 @@ def test_phase_flow_per_start_phase(
     manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["start_phase"] == start_phase
     assert sorted(manifest["phase_artifacts"]) == artifacts
+    # The stubbed phases make no API call; the manifest only reports the usage of the phases
+    # skipped by -s, restored from the earlier run's artifacts and flagged as such.
+    assert sorted(manifest["usage"]["phases"]) == restored_usage
+    assert all(manifest["usage"]["phases"][phase]["restored"] for phase in restored_usage)
+    assert manifest["usage"]["total"]["prompt_tokens"] == 20 * len(restored_usage)
 
 
 def test_audit_only_runs_without_ssh_and_recover_downloaded_from_artifacts(

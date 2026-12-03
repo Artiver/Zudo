@@ -5,11 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from typing import Any
 
 from loguru import logger
 
 from .config import AgentConfig
-from .pipeline import AUDIT_ONLY_PHASE, PHASE_COUNT, CollectionState, run_sudo_collection
+from .pipeline import AUDIT_ONLY_PHASE, LLM_PHASES, PHASE_COUNT, CollectionState, run_sudo_collection
 from .reporting.summary import VERDICT_LABELS, ordered_counts, severity_of, verdict_counts
 from .ssh import AsyncSSH
 
@@ -96,8 +97,9 @@ def open_ssh(args: argparse.Namespace) -> AsyncSSH:
 
 
 def log_summary(state: CollectionState) -> None:
-    """Log the audit outcome: finding counts, judge verdicts and the errors hit."""
+    """Log the audit outcome: finding counts, judge verdicts, the token usage and the errors hit."""
     logger.info(f"Collected {len(state.files)} file(s) into {state.output_dir}")
+    log_token_usage(state.usage.summary())
     findings = state.audit_findings
     if not findings:
         logger.info("Audit: no privilege-escalation findings")
@@ -116,6 +118,22 @@ def log_summary(state: CollectionState) -> None:
         logger.error(f"Errors ({len(state.errors)}):")
         for error in state.errors:
             logger.error(f"  {error}")
+
+
+def log_token_usage(usage: dict[str, Any]) -> None:
+    """Log the token total of every LLM-driven phase and the run total (nothing when no phase made an API call).
+
+    A phase skipped by ``-s`` shows the numbers of the earlier run that produced its agent{n}.json.
+    """
+    if not usage["phases"]:
+        return
+    per_phase = ", ".join(
+        f"{LLM_PHASES.get(int(phase), phase).lower()}={entry['total_tokens']}"
+        + (" [restored]" if entry["restored"] else "")
+        for phase, entry in usage["phases"].items()
+    )
+    total = usage["total"]
+    logger.info(f"Tokens: {per_phase}; total={total['total_tokens']} ({total['api_calls']} API call(s))")
 
 
 async def run(args: argparse.Namespace) -> int:

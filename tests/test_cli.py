@@ -88,6 +88,20 @@ def test_log_summary_reports_high_findings_verdicts_and_errors(logs: list[str]) 
     assert "[high] /a.sh: Shell escape" in text and "[high] /b.sh: Writable path" in text
     assert "None" not in text  # regression: the old code logged finding["issue"], a field the schema does not have
     assert "Errors (1)" in text and "download staging" in text
+    assert "Tokens:" not in text  # no phase made an API call
+
+
+def test_log_summary_reports_the_token_usage_of_every_phase(logs: list[str], usage_block) -> None:
+    state = CollectionState(output_dir=Path("/out"))
+    state.usage.record(2, "analyze[/etc/sudoers]", usage_block(100, 10))
+    state.usage.record(4, "audit[/a.sh]", usage_block(200, 20))
+    state.usage.record(4, "audit[/a.sh]", None)
+    state.usage.restore(5, {"api_calls": 1, "prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6})
+
+    log_summary(state)
+
+    text = "\n".join(logs)
+    assert "Tokens: analyze=110, audit=220, judge=6 [restored]; total=336 (4 API call(s))" in text
 
 
 def test_log_summary_without_findings_still_logs_errors(logs: list[str]) -> None:

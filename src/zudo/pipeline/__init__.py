@@ -2,10 +2,11 @@
 
 from .context import CollectionState, PipelineContext
 from .orchestrator import SudoCollectionPipeline, run_sudo_collection
-from .phase import AUDIT_ONLY_PHASE, PHASE_COUNT
+from .phase import AUDIT_ONLY_PHASE, LLM_PHASES, PHASE_COUNT
 
 __all__ = [
     "AUDIT_ONLY_PHASE",
+    "LLM_PHASES",
     "PHASE_COUNT",
     "CollectionState",
     "PipelineContext",

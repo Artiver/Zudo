@@ -12,29 +12,48 @@ from zudo.llm.tools import TOOL_NAMES, TOOLS, parse_arguments, tools_by_name
 
 
 class _Message:
-    def __init__(self, content: str):
+    def __init__(self, content: str, tool_calls: list | None = None):
         self.content = content
-        self.tool_calls = None
+        self.tool_calls = tool_calls
 
     def model_dump(self, **_: bool) -> dict:
         return {"role": "assistant", "content": self.content}
 
 
+def _response(content: str, usage: object | None = None, tool_calls: list | None = None) -> SimpleNamespace:
+    """One fake chat-completion response: the assistant message and its usage block (``None`` = the API sent none)."""
+    return SimpleNamespace(choices=[SimpleNamespace(message=_Message(content, tool_calls))], usage=usage)
+
+
 class _FakeCompletions:
-    def __init__(self, reply: str):
-        self.reply = reply
+    """Answers from a fixed list of responses, repeating the last one; records every request."""
+
+    def __init__(self, *responses: SimpleNamespace):
+        self.responses = responses or [_response("[]")]
         self.requests: list[dict] = []
 
     async def create(self, **request):
         self.requests.append(request)
-        return SimpleNamespace(choices=[SimpleNamespace(message=_Message(self.reply))], usage=None)
+        return self.responses[min(len(self.requests), len(self.responses)) - 1]
 
 
-def _runner(reply: str = "[]") -> tuple[AgentRunner, _FakeCompletions]:
-    completions = _FakeCompletions(reply)
-    return AgentRunner(
-        SimpleNamespace(chat=SimpleNamespace(completions=completions)), AgentConfig(api_key="k"), None
-    ), completions  # type: ignore[arg-type]
+class _FakeTools:
+    """Stands in for AgentTools: every tool call succeeds."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    async def execute(self, name: str, arguments: dict) -> str:
+        self.calls.append((name, arguments))
+        return "tool output"
+
+
+def _runner(*responses: SimpleNamespace) -> tuple[AgentRunner, _FakeCompletions]:
+    completions = _FakeCompletions(*responses)
+    runner = AgentRunner(
+        SimpleNamespace(chat=SimpleNamespace(completions=completions)), AgentConfig(api_key="k"), _FakeTools()
+    )  # type: ignore[arg-type]
+    return runner, completions
 
 
 def test_agent_runner_sends_no_tool_parameters_when_no_tools_are_allowed() -> None:
@@ -54,6 +73,36 @@ def test_agent_runner_sends_the_allowed_tools_with_auto_choice() -> None:
     request = completions.requests[0]
     assert [tool["function"]["name"] for tool in request["tools"]] == ["namei"]
     assert request["tool_choice"] == "auto"
+
+
+def test_agent_runner_reports_the_usage_of_every_response_as_it_arrives(usage_block) -> None:
+    tool_call = SimpleNamespace(id="c1", function=SimpleNamespace(name="read_local_file", arguments="{}"))
+    runner, completions = _runner(
+        _response("reading the file first", usage_block(100, 20, cached=40), tool_calls=[tool_call]),
+        _response("[]", usage_block(130, 5, reasoning=2)),
+    )
+    seen: list[object | None] = []
+
+    result = asyncio.run(
+        runner.run(
+            agent_name="a",
+            system_prompt="s",
+            user_prompt="u",
+            allowed_tools=tools_by_name({"read_local_file"}),
+            on_usage=seen.append,
+        )
+    )
+
+    assert result == "[]"
+    assert len(completions.requests) == 2  # one per iteration: the tool call, then the final answer
+    assert [(usage.prompt_tokens, usage.completion_tokens) for usage in seen] == [(100, 20), (130, 5)]
+
+
+def test_agent_runner_reports_a_response_without_usage_as_none() -> None:
+    seen: list[object | None] = []
+    runner, _ = _runner(_response("[]", None))
+    asyncio.run(runner.run(agent_name="a", system_prompt="s", user_prompt="u", allowed_tools=[], on_usage=seen.append))
+    assert seen == [None]
 
 
 @pytest.mark.parametrize(

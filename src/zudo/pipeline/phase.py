@@ -18,6 +18,8 @@ from .context import PipelineContext
 PHASE_COUNT = 5
 # ``-s 4`` runs the audit phase only, fully locally (no SSH connection).
 AUDIT_ONLY_PHASE = 4
+# The LLM-driven phases by number; the deterministic phases 1 and 3 make no API calls.
+LLM_PHASES = {2: "Analyze", 4: "Audit", 5: "Judge"}
 
 
 class Phase(ABC):
@@ -65,12 +67,17 @@ class Phase(ABC):
     async def execute(self) -> tuple[dict[str, Any], str] | None:
         """Run the phase; return (agent{n}.json data, agent{n}.md body), or ``None`` to skip saving."""
 
+    def extra_fields(self) -> dict[str, Any]:
+        """Top-level fields this phase adds to every artifact it writes (none for the deterministic phases)."""
+        return {}
+
     async def run(self) -> Path | None:
         """Execute the phase and persist its agent{n}.json / agent{n}.md artifacts."""
         result = await self.execute()
         if result is None:
             return None
         data, md_body = result
+        data = {**data, **self.extra_fields()}
         return save_phase_result(self.output_dir, self.phase_id, self.title, data, md_body, self.ctx.config.model)
 
     def flush_progress(self, report_name: str, data: dict[str, Any], md_body: str, progress: str) -> Path:
@@ -79,6 +86,7 @@ class Phase(ABC):
         Called after every batch so the on-disk report always reflects all
         completed agents, even if a later batch crashes the phase.
         """
+        data = {**data, **self.extra_fields()}
         report = save_report(self.output_dir, report_name, self.ctx.config.model, data, self.ctx.state.errors, progress)
         save_phase_result(self.output_dir, self.phase_id, self.title, data, md_body, self.ctx.config.model)
         logger.info(f"{self.tag} progress flushed — {progress}")
@@ -92,6 +100,10 @@ class AgentPhase(Phase):
         super().__init__(ctx)
         self.agent = agent
 
+    def extra_fields(self) -> dict[str, Any]:
+        """The phase's token usage so far, as recorded in the run's ledger."""
+        return {"usage": self.ctx.state.usage.phase_dict(self.phase_id)}
+
     async def ask_agent(
         self,
         prompt_name: str,
@@ -102,12 +114,14 @@ class AgentPhase(Phase):
     ) -> list[dict[str, Any]]:
         """Render the named prompt, run one agent on it and return the JSON objects from its reply."""
         system_prompt, user_template = self.ctx.prompts[prompt_name]
+        usage = self.ctx.state.usage
         async with self.ctx.agent_semaphore:
             reply = await self.agent.run(
                 agent_name=agent_name,
                 system_prompt=system_prompt,
                 user_prompt=user_template.format(**template_vars),
                 allowed_tools=tools_by_name(allowed_tools),
+                on_usage=lambda response_usage: usage.record(self.phase_id, agent_name, response_usage),
             )
         return extract_json_objects(reply)
 

@@ -321,7 +321,12 @@ class AnalyzePhase(AgentPhase):
         """
         progress = self._progress(data["files_analyzed"], total, failed, final=False)
         save_phase_result(
-            self.output_dir, self.phase_id, self.title, data, self._render(data, progress), self.ctx.config.model
+            self.output_dir,
+            self.phase_id,
+            self.title,
+            {**data, **self.extra_fields()},
+            self._render(data, progress),
+            self.ctx.config.model,
         )
         logger.info(f"{self.tag} progress flushed — {progress}")
 
@@ -344,6 +349,7 @@ class AnalyzePhase(AgentPhase):
                 f"{phase_json_path(self.output_dir, 2).name} not found (or empty) in {self.output_dir}; "
                 "run the pipeline with -s 2 first"
             )
+        ctx.state.usage.restore(2, result.get("usage"))
         escalations = [item for item in result.get("escalations") or [] if isinstance(item, dict)]
         resolved = {str(link): str(real) for link, real in (result.get("resolved") or {}).items()}
         rules = result.get("script_rules")

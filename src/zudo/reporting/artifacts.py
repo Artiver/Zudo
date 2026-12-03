@@ -34,14 +34,20 @@ def _utc_now() -> str:
 def save_phase_result(
     output_dir: Path, phase: int, title: str, data: dict[str, Any], md_body: str, model: str = ""
 ) -> Path:
-    """Write agent{n}.json (metadata + ``data``) and agent{n}.md (header + ``md_body``); returns the .md path."""
+    """Write agent{n}.json (metadata + ``data``) and agent{n}.md (header + ``md_body``); returns the .md path.
+
+    A ``usage`` key in ``data`` (the LLM-driven phases) is shown as a line of the Markdown header.
+    """
     now = _utc_now()
     write_json(
         phase_json_path(output_dir, phase),
         {"phase": phase, "title": title, "generated_at": now, "model": model, **data},
     )
     md_path = phase_md_path(output_dir, phase)
-    md_path.write_text(render_phase_header(phase, title, generated_at=now, model=model, body=md_body), encoding="utf-8")
+    md_path.write_text(
+        render_phase_header(phase, title, generated_at=now, model=model, body=md_body, usage=data.get("usage")),
+        encoding="utf-8",
+    )
     logger.info(f"[AGENT] phase {phase} result saved: agent{phase}.json / agent{phase}.md")
     return md_path
 
