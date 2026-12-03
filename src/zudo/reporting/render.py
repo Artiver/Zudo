@@ -137,6 +137,11 @@ def _judge_of(finding: Finding) -> dict[str, Any]:
     return judge if isinstance(judge, dict) else {}
 
 
+def _indent(text: Any, prefix: str = "    ") -> str:
+    """Indent every line of a multi-line block (a PoC) so it stays inside the list item that holds it."""
+    return "\n".join(f"{prefix}{line}" if line else "" for line in str(text).splitlines())
+
+
 def render_judge(findings: list[Finding], files_judged: list[str], progress: str = "") -> str:
     counts = verdict_counts(findings)
     summary = ", ".join(
@@ -158,5 +163,6 @@ def render_judge(findings: list[Finding], files_judged: list[str], progress: str
         verdict_labels=VERDICT_LABELS,
         verdict_of=verdict_of,
         judge_of=_judge_of,
+        indent=_indent,
         severity_of=lambda finding: _judge_of(finding).get("severity_adjusted") or finding.get("severity", "?"),
     )

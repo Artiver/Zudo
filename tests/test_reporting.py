@@ -155,6 +155,7 @@ def test_renders(tmp_path: Path) -> None:
             "severity": "high",
             "title": "H",
             "file": "/h.sh",
+            "poc": "run h\nls -la /opt",
             "judge": {"verdict": "confirmed", "reasoning": "yes", "severity_adjusted": "medium"},
         },
         {"severity": "low", "title": "L", "file": "/h.sh"},
@@ -165,3 +166,6 @@ def test_renders(tmp_path: Path) -> None:
     assert "**可触发**: 1, **未判定**: 1" in judge_md
     assert "原级别：high → 判定后级别：medium" in judge_md
     assert "**[可触发]** H" in judge_md and "**[未判定]** L" in judge_md
+    # The PoC is a code block indented into the finding's list item, so every line of it gets the indent.
+    assert "  - **POC**：\n    ```bash\n    run h\n    ls -la /opt\n    ```\n" in judge_md
+    assert judge_md.count("**POC**") == 1  # a finding without a PoC gets no block

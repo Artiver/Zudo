@@ -26,6 +26,12 @@ ${'##'} `${path}`
     - ${item}
 % endfor
 % endif
+% if finding.get('poc'):
+  - **POC**：
+    ```bash
+${indent(finding['poc'])}
+    ```
+% endif
 
 % endfor
 % endfor
