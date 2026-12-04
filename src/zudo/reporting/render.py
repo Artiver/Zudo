@@ -5,6 +5,7 @@ Data assembly (what to show, in which order) happens here; layout lives in the t
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -142,6 +143,24 @@ def _indent(text: Any, prefix: str = "    ") -> str:
     return "\n".join(f"{prefix}{line}" if line else "" for line in str(text).splitlines())
 
 
+_TREE_ARROW = re.compile(r"\s*→\s*")
+_TREE_ASCII_ARROW = re.compile(r"\s*(?:-->|->)\s*")
+
+
+def _chain_tree(text: Any) -> str:
+    """The judge's call chain (``入口 → 函数A(...) → 漏洞行``) as a tree with one node per line.
+
+    Returns ``""`` when the text has no arrow separators (a free-form description of where the chain breaks).
+    """
+    text = str(text or "").strip()
+    separators = _TREE_ARROW if "→" in text else _TREE_ASCII_ARROW
+    nodes = [node.strip(" ；;") for node in separators.split(text)]
+    nodes = [node for node in nodes if node]
+    if len(nodes) < 2:
+        return ""
+    return "\n".join([nodes[0], *("    " * depth + f"└── {node}" for depth, node in enumerate(nodes[1:], start=1))])
+
+
 def render_judge(findings: list[Finding], files_judged: list[str], progress: str = "") -> str:
     counts = verdict_counts(findings)
     summary = ", ".join(
@@ -164,5 +183,6 @@ def render_judge(findings: list[Finding], files_judged: list[str], progress: str
         verdict_of=verdict_of,
         judge_of=_judge_of,
         indent=_indent,
+        chain_tree=_chain_tree,
         severity_of=lambda finding: _judge_of(finding).get("severity_adjusted") or finding.get("severity", "?"),
     )

@@ -169,3 +169,32 @@ def test_renders(tmp_path: Path) -> None:
     # The PoC is a code block indented into the finding's list item, so every line of it gets the indent.
     assert "  - **POC**：\n    ```bash\n    run h\n    ls -la /opt\n    ```\n" in judge_md
     assert judge_md.count("**POC**") == 1  # a finding without a PoC gets no block
+
+
+def test_render_judge_draws_the_call_chain_as_a_tree() -> None:
+    def chain(call_chain: str) -> str:
+        finding = {
+            "severity": "high",
+            "title": "H",
+            "file": "/h.sh",
+            "judge": {"verdict": "confirmed", "call_chain": call_chain},
+        }
+        return render_judge([finding], ["/h.sh"]).replace("\r\n", "\n")
+
+    # Each level sits 4 spaces deeper than the previous one; an ASCII arrow inside a level is kept.
+    # The tree is the last block of the document, which ends without a trailing newline.
+    tree = chain("sudo /h.sh → main()（第 12 行） -> write_log() → 漏洞行 132")
+    assert "  - **调用链**：\n    ```\n    sudo /h.sh\n" in tree
+    assert tree.endswith("        └── main()（第 12 行） -> write_log()\n            └── 漏洞行 132\n    ```")
+    # Without a "→", the ASCII arrow is what splits the levels.
+    ascii_tree = chain("sudo /h.sh -> main() -> write_log()")
+    assert ascii_tree.endswith("        └── main()\n            └── write_log()\n    ```")
+    # A free-form description of where the chain breaks has no levels to split and stays inline.
+    plain = chain("fn() 定义于第 80 行，但全脚本无任何调用点")
+    assert plain.endswith("  - **调用链**：fn() 定义于第 80 行，但全脚本无任何调用点")
+    # A verdict without a call chain, or a finding without any verdict, shows no call chain line at all.
+    bare = [
+        {"severity": "low", "title": "L", "file": "/h.sh", "judge": {"verdict": "refuted"}},
+        {"severity": "low", "title": "M", "file": "/h.sh"},
+    ]
+    assert "调用链" not in render_judge(bare, ["/h.sh"])

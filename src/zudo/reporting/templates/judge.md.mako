@@ -11,8 +11,13 @@ ${'##'} `${path}`
 - **[${verdict_labels[verdict_of(finding)]}]** ${finding.get('title') or finding.get('issue', '发现项')}
   - **判定**：${verdict_labels[verdict_of(finding)]}；原级别：${finding.get('severity', '?')} → 判定后级别：${severity_of(finding)}
   - **理由**：${judge_of(finding).get('reasoning', '')}
-% if judge_of(finding).get('call_chain'):
-  - **调用链**：${judge_of(finding)['call_chain']}
+% if chain_tree(judge_of(finding).get('call_chain')):
+  - **调用链**：
+    ```
+${indent(chain_tree(judge_of(finding).get('call_chain')))}
+    ```
+% elif judge_of(finding).get('call_chain'):
+  - **调用链**：${judge_of(finding).get('call_chain')}
 % endif
 % if judge_of(finding).get('preconditions'):
   - **前置条件**：
