@@ -100,7 +100,6 @@ class SudoCollectionPipeline:
             extra={
                 "start_phase": start,
                 "phase_artifacts": {str(phase): str(md_path) for phase, md_path in sorted(completed.items())},
-                "audit_findings_count": len(ctx.state.audit_findings),
                 "usage": ctx.state.usage.summary(),
             },
         )
@@ -112,13 +111,3 @@ class SudoCollectionPipeline:
         md_path = await phase.run()
         if md_path is not None:
             completed[phase.phase_id] = md_path
-
-
-async def run_sudo_collection(
-    ssh: AsyncSSH | None,
-    output_dir: str | Path,
-    config: AgentConfig,
-    start_phase: int = 1,
-) -> CollectionState:
-    """Run (or resume) the pipeline; see :class:`SudoCollectionPipeline`."""
-    return await SudoCollectionPipeline(ssh, output_dir, config, start_phase).run()

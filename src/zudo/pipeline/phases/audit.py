@@ -13,15 +13,13 @@ audit_report.json after every batch.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
 from ...reporting import SEVERITY_ORDER, ordered_counts, render_audit, severity_counts
-from ..phase import AgentPhase, completion_status, run_batched
+from ..phase import AgentPhase, Target, completion_status, read_truncated, run_batched
 
-MAX_EMBEDDED_CONTENT = 60_000
 MAX_SNIPPET_LINES = 10
 AUDIT_REPORT = "audit_report.json"
 AUDIT_PROMPT = "audit_script"
@@ -29,8 +27,6 @@ SCRIPT_SUFFIXES = (".sh", ".py")
 # Remote tools are only exposed when a connection is open (``-s 4`` runs locally).
 LOCAL_TOOLS = frozenset({"read_local_file"})
 REMOTE_TOOLS = frozenset({"read_file", "read_file_metadata", "namei", "download_file"})
-
-Target = tuple[str, Path]  # (remote path, local copy)
 
 
 def is_script(remote_path: str) -> bool:
@@ -45,14 +41,6 @@ def clamp_snippet(finding: dict[str, Any]) -> None:
         lines = snippet.splitlines()
         if len(lines) > MAX_SNIPPET_LINES:
             finding["code_snippet"] = "\n".join(lines[:MAX_SNIPPET_LINES]) + "\n...[截断]"
-
-
-def read_truncated(local_path: Path, limit: int = MAX_EMBEDDED_CONTENT) -> str:
-    """The script text to embed in the prompt, truncated to ``limit`` characters."""
-    content = local_path.read_text(encoding="utf-8", errors="replace")
-    if len(content) > limit:
-        content = content[:limit] + f"\n...[truncated {len(content) - limit} chars]"
-    return content
 
 
 class AuditPhase(AgentPhase):

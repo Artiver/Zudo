@@ -12,6 +12,7 @@ from typing import Any
 from loguru import logger
 
 from ..llm import AgentRunner, extract_json_objects, tools_by_name
+from ..llm.tools import truncate
 from ..reporting import save_phase_result, save_report
 from .context import PipelineContext
 
@@ -20,6 +21,11 @@ PHASE_COUNT = 5
 AUDIT_ONLY_PHASE = 4
 # The LLM-driven phases by number; the deterministic phases 1 and 3 make no API calls.
 LLM_PHASES = {2: "Analyze", 4: "Audit", 5: "Judge"}
+
+# A file handed to an agent: its remote path and its local copy.
+Target = tuple[str, Path]
+# Longest script text embedded in a prompt; an agent reads the rest with read_local_file.
+MAX_EMBEDDED_CONTENT = 60_000
 
 
 class Phase(ABC):
@@ -43,25 +49,17 @@ class Phase(ABC):
     def script_context(self, path: str) -> tuple[str, str]:
         """``(rules, metadata)`` prompt context for a sudoers-referenced file.
 
-        The rules come from the phase-2 escalation items when there are any
-        (each rule with its escalation path and sudo command), else from the
-        plain rule list recovered from an older agent2.json.
+        The rules are the phase-2 escalation items referencing the file, each
+        with its escalation path and sudo command.
         """
         ctx = self.ctx
-        escalations = ctx.script_escalations.get(path)
-        if escalations:
-            rules = "\n".join(
-                f"- `{item.get('rule') or '（规则文本缺失）'}`\n"
-                f"  提权路径：{item.get('escalation_path') or '?'}；执行命令：`{item.get('command') or '?'}`"
-                for item in escalations
-            )
-        else:
-            rules = (
-                "\n".join(f"- {rule}" for rule in ctx.script_rules.get(path, []))
-                or "（未找到引用该文件的 sudoers 规则）"
-            )
+        rules = "\n".join(
+            f"- `{item.get('rule') or '（规则文本缺失）'}`\n"
+            f"  提权路径：{item.get('escalation_path') or '?'}；执行命令：`{item.get('command') or '?'}`"
+            for item in ctx.script_escalations.get(path, [])
+        )
         metadata = ctx.script_metadata.get(path, "（未采集到该文件的元数据）")
-        return rules, metadata
+        return rules or "（未找到引用该文件的 sudoers 规则）", metadata
 
     def collect_downloads(self) -> None:
         """Register the files agents fetched with ``download_file`` so far.
@@ -92,17 +90,18 @@ class Phase(ABC):
         data = {**data, **self.extra_fields()}
         return save_phase_result(self.output_dir, self.phase_id, self.title, data, md_body, self.ctx.config.model)
 
-    def flush_progress(self, report_name: str, data: dict[str, Any], md_body: str, progress: str) -> Path:
-        """Persist partial results: the phase's report JSON plus its agent{n}.json / agent{n}.md.
+    def flush_progress(self, report_name: str | None, data: dict[str, Any], md_body: str, progress: str) -> None:
+        """Persist partial results: agent{n}.json / agent{n}.md, plus the report JSON named ``report_name``.
 
-        Called after every batch so the on-disk report always reflects all
-        completed agents, even if a later batch crashes the phase.
+        Called after every batch so the on-disk artifacts always reflect all
+        completed agents, even if a later batch crashes the phase. A phase
+        without a report file of its own passes ``None``.
         """
         data = {**data, **self.extra_fields()}
-        report = save_report(self.output_dir, report_name, self.ctx.config.model, data, self.ctx.state.errors, progress)
+        if report_name is not None:
+            save_report(self.output_dir, report_name, self.ctx.config.model, data, self.ctx.state.errors, progress)
         save_phase_result(self.output_dir, self.phase_id, self.title, data, md_body, self.ctx.config.model)
         logger.info(f"{self.tag} progress flushed — {progress}")
-        return report
 
 
 class AgentPhase(Phase):
@@ -142,6 +141,11 @@ def completion_status(*, final: bool, failed: int) -> str:
     if not final:
         return "（未全部完成）"
     return "（存在失败 Agent）" if failed else "（全部完成）"
+
+
+def read_truncated(local_path: Path, limit: int = MAX_EMBEDDED_CONTENT) -> str:
+    """The script text to embed in a prompt, truncated to ``limit`` characters."""
+    return truncate(local_path.read_text(encoding="utf-8", errors="replace"), limit)
 
 
 async def run_batched[T](

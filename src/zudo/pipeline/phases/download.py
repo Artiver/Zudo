@@ -37,7 +37,7 @@ async def batch_download(ssh: AsyncSSH, targets: Sequence[str], state: Collectio
 
     try:
         await ssh.execute_root_command(commands)
-        await ssh.download_files((STAGING_DIR,), state.output_dir)
+        await ssh.download_dir(STAGING_DIR, state.output_dir)
     finally:
         await ssh.remove_staging_dir(STAGING_DIR)
 

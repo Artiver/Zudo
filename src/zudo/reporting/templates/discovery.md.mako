@@ -3,9 +3,6 @@
 
 % for path in sudoers_files:
 - `${path}`
-% if pysudoers.get(path):
-  — ${pysudoers[path]}
-% endif
 % endfor
 % if not sudoers_files:
 - （无）

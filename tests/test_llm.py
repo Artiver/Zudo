@@ -138,6 +138,7 @@ def test_tool_schemas_are_unique_and_selectable() -> None:
     names = [tool["function"]["name"] for tool in TOOLS]
     assert len(names) == len(set(names))
     assert set(names) == TOOL_NAMES
+    assert "exec_command" not in TOOL_NAMES  # no agent is ever offered a shell; only the pipeline probes with it
     selected = tools_by_name({"namei", "read_local_file"})
     assert [tool["function"]["name"] for tool in selected] == ["read_local_file", "namei"]
     assert tools_by_name({"nope"}) == []

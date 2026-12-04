@@ -111,8 +111,8 @@ def test_recover_downloaded_prefers_agent3_json_then_scans_staging_dir(tmp_path:
 
 
 def test_renders(tmp_path: Path) -> None:
-    discovery = render_discovery(["/etc/sudoers"], ["oops"], {"/etc/sudoers": "4 rule(s)"})
-    assert "/etc/sudoers" in discovery and "4 rule(s)" in discovery and "oops" in discovery
+    discovery = render_discovery(["/etc/sudoers"], ["oops"])
+    assert "/etc/sudoers" in discovery and "oops" in discovery
 
     item = {
         "config": "/etc/sudoers",

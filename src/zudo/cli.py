@@ -12,7 +12,7 @@ from loguru import logger
 from .config import AgentConfig
 from .llm import ECHO_WORD, create_client, describe_failure, probe_model
 from .llm.usage import TokenUsage
-from .pipeline import AUDIT_ONLY_PHASE, LLM_PHASES, PHASE_COUNT, CollectionState, run_sudo_collection
+from .pipeline import AUDIT_ONLY_PHASE, LLM_PHASES, PHASE_COUNT, CollectionState, SudoCollectionPipeline
 from .reporting.summary import VERDICT_LABELS, ordered_counts, severity_of, verdict_counts
 from .ssh import AsyncSSH
 
@@ -153,7 +153,7 @@ async def run(args: argparse.Namespace) -> int:
         if args.start_phase != AUDIT_ONLY_PHASE:
             ssh = open_ssh(args)
             await ssh.login()
-        state = await run_sudo_collection(ssh, args.dest, AgentConfig.from_env(), start_phase=args.start_phase)
+        state = await SudoCollectionPipeline(ssh, args.dest, AgentConfig.from_env(), args.start_phase).run()
         log_summary(state)
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI boundary

@@ -202,18 +202,9 @@ def test_analyze_phase_extracts_escalations_then_verifies_scripts(tmp_path: Path
         "/etc/sudoers": SUDOERS_ITSELF,
         "/opt/link.sh": "symbolic link — replaced by actual path /opt/real.sh",
     }
-    # Rule mappings cover every referenced script, including the ones dropped below.
-    assert data["script_rules"] == {
-        "/opt/a/b.sh": [ESCALATION["rule"]],
-        "/opt/real.sh": ["ops ALL=(root) /opt/link.sh"],
-        "/usr/bin/vi": ["user ALL=(root) /usr/bin/vi /etc/hosts"],
-        "/opt/missing.sh": ["user ALL=(root) /opt/missing.sh"],
-        "visudo": ["user ALL=(root) visudo"],
-        "/etc/sudoers": ["user ALL=(root) sudoedit /etc/sudoers"],
-    }
     assert ctx.state.escalations == items
     assert ctx.script_paths == set(data["script_paths"])
-    assert ctx.script_rules == data["script_rules"]
+    # The rule mapping covers every referenced script, including the ones dropped above.
     by_rule = {item["rule"]: item for item in items}
     assert ctx.script_escalations == {
         "/opt/a/b.sh": [by_rule[ESCALATION["rule"]]],
@@ -247,7 +238,7 @@ def test_analyze_phase_run_saves_agent2_artifacts(tmp_path: Path) -> None:
     assert data is not None
     assert data["title"] == "Analyze" and data["model"] == "gpt-4o"
     assert data["escalations"] == [] and data["files_analyzed"] == ["/etc/sudoers"]
-    assert data["script_paths"] == [] and data["script_rules"] == {} and data["metadata"] == {}
+    assert data["script_paths"] == [] and data["metadata"] == {}
     assert md_path.read_text(encoding="utf-8").startswith("# Agent 2 · Analyze")
     assert "（无授权规则或分析失败）" in md_path.read_text(encoding="utf-8")
 
@@ -282,13 +273,14 @@ def test_analyze_phase_keeps_going_when_one_agent_fails(tmp_path: Path, monkeypa
         {"analyze[/etc/sudoers]": json.dumps([ESCALATION]), "analyze[/etc/sudoers.d/ops]": RuntimeError("boom")}
     )
     saved: list[str] = []
-    original = AnalyzePhase.__dict__["_persist"]
+    original = AnalyzePhase.flush_progress
 
-    def record(self: AnalyzePhase, data: dict, total: int, failed: int) -> None:
-        saved.append(self._render(data, self._progress(data["files_analyzed"], total, failed, final=False)))
-        original(self, data, total, failed)
+    def record(self: AnalyzePhase, report_name: str | None, data: dict, md_body: str, progress: str) -> None:
+        assert report_name is None  # the analyze phase has no separate report file
+        saved.append(md_body)
+        original(self, report_name, data, md_body, progress)
 
-    monkeypatch.setattr(AnalyzePhase, "_persist", record)
+    monkeypatch.setattr(AnalyzePhase, "flush_progress", record)
     phase = AnalyzePhase(ctx, agent)  # type: ignore[arg-type]
 
     data, md = asyncio.run(phase.execute())
@@ -325,7 +317,6 @@ def test_analyze_phase_load_saved_restores_escalations(tmp_path: Path) -> None:
             "escalations": [item, "junk"],
             "files_analyzed": ["/etc/sudoers"],
             "script_paths": ["/opt/real.sh"],
-            "script_rules": {"/opt/real.sh": [item["rule"]]},
             "metadata": {"/opt/real.sh": "Owner: root:root"},
             "resolved": {"/opt/a/b.sh": "/opt/real.sh"},
             "usage": usage,
@@ -337,7 +328,6 @@ def test_analyze_phase_load_saved_restores_escalations(tmp_path: Path) -> None:
     assert ctx.state.escalations == [item]
     assert ctx.script_paths == {"/opt/real.sh"}
     assert ctx.script_escalations == {"/opt/real.sh": [item]}  # the saved symlink mapping is applied
-    assert ctx.script_rules == {"/opt/real.sh": [item["rule"]]}
     assert ctx.script_metadata == {"/opt/real.sh": "Owner: root:root"}
     # The tokens spent by the earlier run are back in the ledger, flagged as restored.
     assert ctx.state.usage.phase_dict(2) == {
@@ -347,24 +337,20 @@ def test_analyze_phase_load_saved_restores_escalations(tmp_path: Path) -> None:
     assert ctx.state.usage.summary()["phases"]["2"]["restored"] is True
 
 
-def test_analyze_phase_load_saved_accepts_results_from_before_the_llm_phase(tmp_path: Path) -> None:
+def test_analyze_phase_load_saved_rejects_results_without_escalation_items(tmp_path: Path) -> None:
+    # Artifacts from before the escalation items existed carry a plain rule list instead; they are not resumed.
     save_phase_result(
         tmp_path,
         2,
         "Analyze",
-        {
-            "per_file": {},
-            "script_paths": ["/opt/a.sh"],
-            "script_rules": {"/opt/a.sh": ["alice ALL = /opt/a.sh"]},
-            "metadata": {},
-        },
+        {"script_paths": ["/opt/a.sh"], "script_rules": {"/opt/a.sh": ["alice ALL = /opt/a.sh"]}, "metadata": {}},
         "x",
     )
-    ctx = _context(tmp_path, None)
-    AnalyzePhase(ctx, None).load_saved()  # type: ignore[arg-type]
-    assert ctx.state.escalations == [] and ctx.script_escalations == {}
-    assert ctx.script_rules == {"/opt/a.sh": ["alice ALL = /opt/a.sh"]}
-    assert ctx.script_paths == {"/opt/a.sh"}
+    phase = AnalyzePhase(_context(tmp_path, None), None)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match=r"agent2\.json"):
+        phase.load_saved()
+    phase.load_saved(tolerant=True)  # only warns
+    assert phase.ctx.script_paths == set()
 
 
 def test_analyze_phase_load_saved_tolerant() -> None:

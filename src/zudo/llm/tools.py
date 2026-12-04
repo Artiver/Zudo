@@ -15,6 +15,9 @@ from ..config import DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_TOOL_OUTPUT
 from ..mirror import local_mirror_path, normalize_remote_path
 from ..ssh import AsyncSSH
 
+# What every remote tool raises in local-only mode (``-s 4``: no SSH connection was opened).
+NO_SSH = "remote tools are unavailable: no SSH connection in local-only mode"
+
 
 def truncate(text: str, limit: int = DEFAULT_MAX_TOOL_OUTPUT) -> str:
     if len(text) <= limit:
@@ -86,22 +89,9 @@ def parse_arguments(raw: str | None) -> dict[str, Any]:
     return parsed
 
 
+# The schemas offered to the agents. ``exec_command`` deliberately has none: no agent may run
+# shell commands, as the prompts promise; that method only serves the pipeline's own probes.
 TOOLS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "exec_command",
-            "description": "Run a read-only shell command on the remote host and return stdout/stderr.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Shell command to execute."},
-                    "as_root": {"type": "boolean", "description": "Run with root privileges via su.", "default": False},
-                },
-                "required": ["command"],
-            },
-        },
-    },
     {
         "type": "function",
         "function": {
@@ -242,21 +232,24 @@ class AgentTools:
         self._download_errors: dict[str, str] = {}
         self._download_locks: dict[str, asyncio.Lock] = {}
 
-    async def _run(self, command: str) -> str:
+    def _connected(self) -> AsyncSSH:
+        """The SSH session behind the remote tools."""
         if self.ssh is None:
-            raise RuntimeError("remote tools are unavailable: no SSH connection in local-only mode")
-        results = await self.ssh.execute_root_command((command,))
+            raise RuntimeError(NO_SSH)
+        return self.ssh
+
+    async def _run(self, command: str, *, as_root: bool = True) -> str:
+        """Run ``command`` on the host, as root unless ``as_root`` is false; returns its truncated stdout."""
+        ssh = self._connected()
+        execute = ssh.execute_root_command if as_root else ssh.execute_user_command
+        results = await execute((command,))
         return truncate(results[0][0], self.max_tool_output) if results else ""
 
     async def exec_command(self, command: str, as_root: bool = False) -> str:
+        """Run ``command`` for the pipeline itself; this is no agent tool and is never offered to the model."""
         if not isinstance(command, str) or not command.strip():
             raise ValueError("command must be a non-empty string")
-        if as_root:
-            return await self._run(command)
-        if self.ssh is None:
-            raise RuntimeError("remote tools are unavailable: no SSH connection in local-only mode")
-        results = await self.ssh.execute_user_command((command,))
-        return truncate(results[0][0], self.max_tool_output) if results else ""
+        return await self._run(command, as_root=as_root)
 
     async def list_dir(self, path: str) -> str:
         return await self._run(f"ls -la -- {shlex.quote(path)}")
@@ -295,10 +288,9 @@ class AgentTools:
                 raise RuntimeError(error)
             cached = local_path.is_file()
             if not cached:
-                if self.ssh is None:
-                    raise RuntimeError("remote tools are unavailable: no SSH connection in local-only mode")
+                ssh = self._connected()
                 try:
-                    self._metadata[remote_path] = await self._fetch(self.ssh, remote_path, local_path)
+                    self._metadata[remote_path] = await self._fetch(ssh, remote_path, local_path)
                 except Exception as exc:
                     self._download_errors[remote_path] = str(exc)
                     raise
@@ -327,8 +319,7 @@ class AgentTools:
         info = await self.read_file_metadata(remote_path)
         if "File:" not in info and not ssh.has_root:
             # Without root credentials the probe above ran nowhere: repeat it as the login user.
-            results = await ssh.execute_user_command((metadata_command(remote_path),))
-            info = truncate(results[0][0]) if results else ""
+            info = await self._run(metadata_command(remote_path), as_root=False)
         if "File:" not in info:
             raise RuntimeError(f"{remote_path} does not exist on the remote host")
         if metadata_field(info, "Type") == "directory":

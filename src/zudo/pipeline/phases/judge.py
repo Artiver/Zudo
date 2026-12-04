@@ -94,11 +94,12 @@ class JudgePhase(AgentPhase):
         if not by_file:
             logger.info(f"{self.tag} no audit findings to judge, skipping")
             return None
-        files_judged = sorted(by_file)
-        total = sum(len(indexes) for indexes in by_file.values())
+        items = sorted(by_file.items())
+        files_judged = [path for path, _ in items]
+        total = sum(len(indexes) for _, indexes in items)
         failed = 0
         try:
-            failed = await self._run_judge(by_file)
+            failed = await self._run_judge(items, total)
         except Exception as exc:  # noqa: BLE001 - the findings stay valid without judge verdicts
             ctx.state.add_error(f"judge phase failed: {exc}")
             failed += 1
@@ -119,13 +120,11 @@ class JudgePhase(AgentPhase):
             JUDGE_REPORT, data, render_judge(data["findings"], data["files_judged"], progress), progress
         )
 
-    async def _run_judge(self, by_file: dict[str, list[int]]) -> int:
+    async def _run_judge(self, items: list[tuple[str, list[int]]], total: int) -> int:
         """Run one judge agent per audited file, flushing after every batch; returns the number of failures."""
         ctx = self.ctx
         findings = ctx.state.audit_findings
-        items = sorted(by_file.items())
-        files_judged: list[str] = []
-        total = sum(len(indexes) for _, indexes in items)
+        files_judged: list[str] = []  # the files finished so far, for the progress line of a flush
         logger.info(
             f"{self.tag} judging {total} finding(s) over {len(items)} file(s) "
             f"with up to {ctx.config.agent_concurrency} concurrent agent(s)"

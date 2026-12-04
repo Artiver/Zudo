@@ -61,7 +61,7 @@ def output_dir(tmp_path: Path) -> Path:
     }
     saved = {
         1: {"sudoers_files": ["/etc/sudoers"], "downloaded": {}},
-        2: {"script_paths": ["/opt/a.sh"], "script_rules": {}, "metadata": {}, "per_file": {}, "usage": usage},
+        2: {"escalations": [], "script_paths": ["/opt/a.sh"], "metadata": {}, "usage": usage},
         3: {"downloaded": {"/opt/a.sh": str(script)}},
         4: {
             "findings": [{"severity": "high", "file": "/opt/a.sh"}],
@@ -163,10 +163,13 @@ def test_agent_phase_renders_prompt_and_extracts_json(tmp_path: Path) -> None:
     assert isinstance(phase, AgentPhase)
 
     assert phase.script_context("/missing") == ("（未找到引用该文件的 sudoers 规则）", "（未采集到该文件的元数据）")
-    ctx.script_rules["/opt/a.sh"] = ["alice ALL = /opt/a.sh"]
+    ctx.script_escalations["/opt/a.sh"] = [
+        {"rule": "alice ALL = /opt/a.sh", "escalation_path": "alice -> root", "command": "sudo /opt/a.sh"}
+    ]
     ctx.script_metadata["/opt/a.sh"] = "Owner: root:root"
     rules, metadata = phase.script_context("/opt/a.sh")
-    assert (rules, metadata) == ("- alice ALL = /opt/a.sh", "Owner: root:root")
+    assert rules == "- `alice ALL = /opt/a.sh`\n  提权路径：alice -> root；执行命令：`sudo /opt/a.sh`"
+    assert metadata == "Owner: root:root"
 
     result = asyncio.run(
         phase.ask_agent(
@@ -175,22 +178,19 @@ def test_agent_phase_renders_prompt_and_extracts_json(tmp_path: Path) -> None:
     )
     assert result == [{"verdict": "confirmed"}]
     assert agent.seen["system_prompt"] == "be strict"
-    assert agent.seen["user_prompt"] == "judge /opt/a.sh with - alice ALL = /opt/a.sh / Owner: root:root"
+    assert agent.seen["user_prompt"] == f"judge /opt/a.sh with {rules} / Owner: root:root"
     assert agent.seen["agent_name"] == "j"
     assert [tool["function"]["name"] for tool in agent.seen["allowed_tools"]] == ["namei"]  # type: ignore[index]
 
 
-def test_script_context_prefers_the_phase2_escalation_items(tmp_path: Path) -> None:
+def test_script_context_lists_every_escalation_item_of_the_file(tmp_path: Path) -> None:
     phase = JudgePhase(_context(tmp_path, None, {}), None)  # type: ignore[arg-type]
     ctx = phase.ctx
-    ctx.script_rules["/opt/a.sh"] = ["alice ALL=(root) /opt/a.sh"]
-    ctx.script_metadata["/opt/a.sh"] = "Owner: root:root"
-    assert phase.script_context("/opt/a.sh") == ("- alice ALL=(root) /opt/a.sh", "Owner: root:root")
-
     ctx.script_escalations["/opt/a.sh"] = [
         {"rule": "alice ALL=(root) /opt/a.sh", "escalation_path": "alice -> root", "command": "sudo /opt/a.sh"},
-        {"rule": "", "escalation_path": "", "command": ""},
+        {"rule": "", "escalation_path": "", "command": ""},  # a half-empty item still gets its own line
     ]
+    ctx.script_metadata["/opt/a.sh"] = "Owner: root:root"
     assert phase.script_context("/opt/a.sh") == (
         "- `alice ALL=(root) /opt/a.sh`\n  提权路径：alice -> root；执行命令：`sudo /opt/a.sh`\n"
         "- `（规则文本缺失）`\n  提权路径：?；执行命令：`?`",

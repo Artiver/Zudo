@@ -28,17 +28,17 @@ class CollectionState:
     # Token usage of the LLM-driven phases (2 / 4 / 5), recorded as the API responses arrive.
     usage: UsageLedger = field(default_factory=UsageLedger)
 
-    def add_file(self, remote_path: str, local_path: Path) -> dict[str, Any]:
+    def add_file(self, remote_path: str, local_path: Path) -> None:
         """Register a downloaded file with its size and SHA-256."""
         data = local_path.read_bytes()
-        entry = {
-            "remote_path": remote_path,
-            "local_path": str(local_path),
-            "size": len(data),
-            "sha256": hashlib.sha256(data).hexdigest(),
-        }
-        self.files.append(entry)
-        return entry
+        self.files.append(
+            {
+                "remote_path": remote_path,
+                "local_path": str(local_path),
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        )
 
     def add_error(self, message: str) -> None:
         self.errors.append(message)
@@ -61,10 +61,9 @@ class PipelineContext:
     sudoers_files: list[str] = field(default_factory=list)
     script_paths: set[str] = field(default_factory=set)
     downloaded: dict[str, Path] = field(default_factory=dict)
-    # Sudoers rules / escalation items referencing each script and the script's
-    # metadata (phase 2), consumed by the audit and judge phases as prompt context.
-    # Both are keyed by the path phase 3 downloads (the actual path of a symlink).
-    script_rules: dict[str, list[str]] = field(default_factory=dict)
+    # The escalation items referencing each script, and the script's metadata
+    # (phase 2), consumed by the audit and judge phases as prompt context. Both
+    # are keyed by the path phase 3 downloads (the actual path of a symlink).
     script_escalations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     script_metadata: dict[str, str] = field(default_factory=dict)
 

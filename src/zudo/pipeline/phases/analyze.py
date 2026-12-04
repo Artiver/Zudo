@@ -15,16 +15,14 @@ import asyncio
 import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
 from ...llm.tools import metadata_field
-from ...reporting import load_phase_result, phase_json_path, render_analyze, save_phase_result
+from ...reporting import load_phase_result, phase_json_path, render_analyze
 from ..context import PipelineContext
-from ..phase import AgentPhase, completion_status, run_batched
-from .audit import read_truncated
+from ..phase import AgentPhase, Target, completion_status, read_truncated, run_batched
 from .download import batch_download
 
 ANALYZE_PROMPT = "analyze_sudoers"
@@ -37,8 +35,6 @@ ESCALATION_FIELDS = ("rule", *EXTRACTED_FIELDS)
 MISSING_ON_REMOTE = "does not exist on remote host (read_file_metadata returned nothing)"
 NON_ABSOLUTE_SCRIPT = "is not an absolute path — cannot be verified or downloaded"
 SUDOERS_ITSELF = "sudoers configuration file itself — already downloaded in phase 1"
-
-Target = tuple[str, Path]  # (remote sudoers path, local copy)
 
 
 def normalize_escalations(items: Sequence[Any], config: str) -> list[dict[str, str]]:
@@ -223,7 +219,6 @@ class AnalyzePhase(AgentPhase):
                 dropped.setdefault(script, NON_ABSOLUTE_SCRIPT)
         ctx.script_paths = set(metadata)
         ctx.script_escalations = index_escalations(escalations, resolved)
-        ctx.script_rules = {path: [item["rule"] for item in items] for path, items in ctx.script_escalations.items()}
         ctx.script_metadata = dict(metadata)
         logger.info(
             f"{self.tag} extracted {len(escalations)} escalation item(s) from {len(targets)} sudoers file(s); "
@@ -233,7 +228,8 @@ class AnalyzePhase(AgentPhase):
 
         files_analyzed = [remote for remote, _ in targets]
         data = self._result(files_analyzed, sorted(ctx.script_paths), metadata, dropped, resolved)
-        return data, self._render(data, self._progress(files_analyzed, len(targets), failed, final=True))
+        progress = self._progress(files_analyzed, len(targets), failed, final=True)
+        return data, render_analyze(**data, progress=progress)
 
     async def _run_analysis(self, targets: list[Target]) -> int:
         """Run one analysis agent per sudoers file, saving after every batch; returns the number of failures."""
@@ -260,7 +256,7 @@ class AnalyzePhase(AgentPhase):
 
         def after_batch(batch: Sequence[Target], is_final: bool, failed: int) -> None:
             files_analyzed.extend(remote for remote, _ in batch)
-            self._persist(self._result(files_analyzed, [], {}, {}, {}), len(targets), failed)
+            self._flush(self._result(files_analyzed, [], {}, {}, {}), len(targets), failed)
 
         return await run_batched(
             targets,
@@ -278,14 +274,14 @@ class AnalyzePhase(AgentPhase):
         dropped: dict[str, str],
         resolved: dict[str, str],
     ) -> dict[str, Any]:
-        """The agent2.json payload for the escalation items extracted so far."""
-        escalations = self.ctx.state.escalations
-        grouped = index_escalations(escalations, resolved)
+        """The agent2.json payload for the escalation items extracted so far.
+
+        The keys are the parameters of :func:`render_analyze`, which turns the payload into agent2.md.
+        """
         return {
-            "escalations": escalations,
+            "escalations": self.ctx.state.escalations,
             "files_analyzed": sorted(files_analyzed),
             "script_paths": script_paths,
-            "script_rules": {path: [item["rule"] for item in items] for path, items in grouped.items()},
             "metadata": metadata,
             "dropped": dropped,
             "resolved": resolved,
@@ -294,18 +290,7 @@ class AnalyzePhase(AgentPhase):
     def _progress(self, files_analyzed: Sequence[str], total: int, failed: int, *, final: bool) -> str:
         return f"{len(files_analyzed)}/{total} 文件已分析{completion_status(final=final, failed=failed)}"
 
-    def _render(self, data: dict[str, Any], progress: str) -> str:
-        return render_analyze(
-            data["escalations"],
-            data["files_analyzed"],
-            data["script_paths"],
-            data["metadata"],
-            data["dropped"],
-            data["resolved"],
-            progress,
-        )
-
-    def _persist(self, data: dict[str, Any], total: int, failed: int) -> None:
+    def _flush(self, data: dict[str, Any], total: int, failed: int) -> None:
         """Write agent2.json / agent2.md for the items extracted so far.
 
         A partial save never claims completion: the phase is only done once
@@ -313,15 +298,7 @@ class AnalyzePhase(AgentPhase):
         written by :meth:`Phase.run`.
         """
         progress = self._progress(data["files_analyzed"], total, failed, final=False)
-        save_phase_result(
-            self.output_dir,
-            self.phase_id,
-            self.title,
-            {**data, **self.extra_fields()},
-            self._render(data, progress),
-            self.ctx.config.model,
-        )
-        logger.info(f"{self.tag} progress flushed — {progress}")
+        self.flush_progress(None, data, render_analyze(**data, progress=progress), progress)
 
     def load_saved(self, tolerant: bool = False) -> None:
         """Restore the phase-2 result from agent2.json (used when resuming at phase 3+).
@@ -331,7 +308,7 @@ class AnalyzePhase(AgentPhase):
         """
         ctx = self.ctx
         result = load_phase_result(self.output_dir, 2)
-        if not result or not result.get("script_paths"):
+        if not result or not isinstance(result.get("escalations"), list) or not result.get("script_paths"):
             if tolerant:
                 logger.warning(
                     f"{self.tag} no agent2.json (or empty) in {self.output_dir}; "
@@ -343,21 +320,13 @@ class AnalyzePhase(AgentPhase):
                 "run the pipeline with -s 2 first"
             )
         ctx.state.usage.restore(2, result.get("usage"))
-        escalations = [item for item in result.get("escalations") or [] if isinstance(item, dict)]
+        escalations = [item for item in result["escalations"] if isinstance(item, dict)]
         resolved = {str(link): str(real) for link, real in (result.get("resolved") or {}).items()}
-        rules = result.get("script_rules")
         ctx.state.escalations = escalations
         ctx.script_paths = set(result["script_paths"])
         ctx.script_escalations = index_escalations(escalations, resolved)
-        # Older agent2.json files carry no escalation items: keep their plain rule list.
-        ctx.script_rules = (
-            {str(path): [str(rule) for rule in items] for path, items in rules.items()}
-            if isinstance(rules, dict)
-            else {path: [item.get("rule", "") for item in items] for path, items in ctx.script_escalations.items()}
-        )
         ctx.script_metadata = dict(result.get("metadata", {}))
         logger.info(
             f"{self.tag} skipping phase 2: loaded {len(escalations)} escalation item(s), "
-            f"{len(ctx.script_paths)} script path(s), {len(ctx.script_rules)} rule mapping(s), "
-            f"{len(ctx.script_metadata)} metadata entry(s) from agent2.json"
+            f"{len(ctx.script_paths)} script path(s), {len(ctx.script_metadata)} metadata entry(s) from agent2.json"
         )

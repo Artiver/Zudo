@@ -130,12 +130,21 @@ def test_agent_phase_flush_progress_writes_the_token_usage_into_every_artifact(t
     ctx.state.usage.record(5, "judge[/a.sh]", usage_block(10, 2))
     phase = JudgePhase(ctx, None)  # type: ignore[arg-type]
 
-    report = phase.flush_progress("judge_report.json", {"files_judged": ["/a.sh"]}, "body", "1/1 done")
+    phase.flush_progress("judge_report.json", {"files_judged": ["/a.sh"]}, "body", "1/1 done")
 
     totals = TokenUsage(api_calls=1, prompt_tokens=10, completion_tokens=2, total_tokens=12).as_dict()
     usage = {**totals, "agents": {"judge[/a.sh]": totals}}
-    assert json.loads(report.read_text(encoding="utf-8"))["usage"] == usage
+    report = json.loads((tmp_path / "judge_report.json").read_text(encoding="utf-8"))
+    assert report["usage"] == usage and report["progress"] == "1/1 done"
     assert json.loads((tmp_path / "agent5.json").read_text(encoding="utf-8"))["usage"] == usage
+
+
+def test_agent_phase_flush_progress_without_a_report_writes_only_the_phase_artifacts(tmp_path: Path) -> None:
+    phase = AnalyzePhase(_context(tmp_path, start_phase=2), None)  # type: ignore[arg-type]
+
+    phase.flush_progress(None, {"escalations": []}, "body", "0/1 文件已分析（未全部完成）")
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["agent2.json", "agent2.md"]
 
 
 def test_deterministic_phases_add_no_fields_to_their_artifacts(tmp_path: Path) -> None:

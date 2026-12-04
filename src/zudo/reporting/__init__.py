@@ -3,7 +3,6 @@
 from .artifacts import (
     load_phase_result,
     phase_json_path,
-    phase_md_path,
     save_manifest,
     save_phase_result,
     save_report,
@@ -33,7 +32,6 @@ __all__ = [
     "load_phase_result",
     "ordered_counts",
     "phase_json_path",
-    "phase_md_path",
     "render_analyze",
     "render_audit",
     "render_discovery",

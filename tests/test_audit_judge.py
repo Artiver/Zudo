@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from zudo.pipeline.phases.audit import clamp_snippet, is_script, read_truncated
+from zudo.pipeline.phase import read_truncated
+from zudo.pipeline.phases.audit import clamp_snippet, is_script
 from zudo.pipeline.phases.judge import group_findings_by_file, normalize_verdict
 
 

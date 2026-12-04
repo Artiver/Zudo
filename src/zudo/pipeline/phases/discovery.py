@@ -5,10 +5,8 @@ No LLM agent is involved. ``/etc/sudoers`` (and the default drop-in dir
 ``#include`` / ``#includedir`` / ``@include`` / ``@includedir`` directives and
 newly referenced files/directories are fetched recursively until closure.
 
-pysudoers (>= 3.0) silently skips include directives when parsing
-("Ignore includes for now") and its stock parser even rejects ``@include``
-lines, so include targets are extracted from the raw file text while
-pysudoers provides a best-effort rules/defaults summary of each downloaded file.
+Include targets are read from the raw file text, which is all this phase
+needs: interpreting the rules is the job of the phase-2 agents.
 """
 
 from __future__ import annotations
@@ -18,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 from loguru import logger
-from pysudoers import Sudoers
 
 from ...reporting import load_phase_result, phase_json_path, render_discovery
 from ...ssh import AsyncSSH
@@ -53,24 +50,6 @@ def includedir_keeps(name: str) -> bool:
     """Apply sudoers includedir semantics to an entry name: skip ``.``-containing and ``~``-suffixed names."""
     base = name.rsplit("/", 1)[-1]
     return bool(base) and "." not in base and not base.endswith("~")
-
-
-def pysudoers_summary(local_path: Path) -> str | None:
-    """Best-effort parse of a downloaded sudoers file with pysudoers.
-
-    Returns a short summary, or ``None`` when the file cannot be parsed
-    (non-ascii content, an ``@include`` line, duplicate/bad syntax — none of
-    which should stop the deterministic discovery).
-    """
-    try:
-        parsed = Sudoers(local_path)
-    except Exception as exc:  # noqa: BLE001 - pysudoers is advisory only here
-        logger.debug(f"[AGENT] pysudoers could not parse {local_path.name}: {exc}")
-        return None
-    aliases = sum(len(getattr(parsed, f"{alias}_aliases")) for alias in ("cmnd", "host", "runas", "user"))
-    # pysudoers appends an empty rule for the include lines it ignores; do not count it.
-    rules = sum(1 for rule in parsed.rules if rule)
-    return f"{rules} rule(s), {aliases} alias(es), {len(parsed.defaults)} default(s)"
 
 
 async def remote_path_is(ssh: AsyncSSH, test: str, path: str) -> bool:
@@ -110,7 +89,6 @@ class DiscoveryPhase(Phase):
         seen_files: set[str] = set()
         seen_dirs: set[str] = set()
         downloaded: dict[str, Path] = {}
-        summaries: dict[str, str] = {}
 
         while file_queue or dir_queue:
             # Expand pending includedirs into their member files first.
@@ -138,7 +116,6 @@ class DiscoveryPhase(Phase):
 
             # Parse each newly downloaded copy for further include directives.
             for remote, local in sorted(got.items()):
-                summaries[remote] = pysudoers_summary(local) or "unparsed by pysudoers"
                 content = local.read_text(encoding="utf-8", errors="replace")
                 for kind, target in extract_include_targets(content):
                     if not target.startswith("/"):
@@ -157,9 +134,8 @@ class DiscoveryPhase(Phase):
                 "sudoers_files": ctx.sudoers_files,
                 "downloaded": {remote: str(local) for remote, local in downloaded.items()},
                 "includedirs": sorted(seen_dirs),
-                "pysudoers": summaries,
             },
-            render_discovery(ctx.sudoers_files, errors_before, summaries),
+            render_discovery(ctx.sudoers_files, errors_before),
         )
 
     def load_saved(self) -> None:

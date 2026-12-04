@@ -74,8 +74,8 @@ def _format_usage(usage: dict[str, Any] | None) -> str:
     )
 
 
-def render_discovery(sudoers_files: list[str], errors: list[str], pysudoers: dict[str, str] | None = None) -> str:
-    return _render_body("discovery.md.mako", sudoers_files=sudoers_files, errors=errors, pysudoers=pysudoers or {})
+def render_discovery(sudoers_files: list[str], errors: list[str]) -> str:
+    return _render_body("discovery.md.mako", sudoers_files=sudoers_files, errors=errors)
 
 
 def render_analyze(

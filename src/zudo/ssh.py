@@ -259,20 +259,20 @@ class AsyncSSH:
     async def _download(self, source: str, dest: Path) -> None:
         conn = await self._connection()
         await asyncssh.scp((conn, source), dest, recurse=True)
-        logger.info(f"[SCP] got {source} [{self.ssh_ip}]")
 
-    async def download_files(self, sources: Sequence[str], dest_dir: str | Path) -> None:
-        """Download remote files or directories into ``dest_dir``.
+    async def download_dir(self, source: str, dest_dir: str | Path) -> None:
+        """Download the remote directory ``source`` recursively into ``dest_dir``.
 
-        One failing source is logged and does not abort the rest of the batch.
+        A failure is logged instead of raised: the caller reports every file
+        that did not arrive, and the run goes on with the ones that did.
         """
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
-        for source in sources:
-            try:
-                await self._download(source, dest)
-            except Exception as exc:  # noqa: BLE001 - one failure must not abort the batch
-                logger.error(f"[SCP] get {source} failed: {exc}")
+        try:
+            await self._download(source, dest)
+            logger.info(f"[SCP] got {source} [{self.ssh_ip}]")
+        except Exception as exc:  # noqa: BLE001 - a failed download must not abort the run
+            logger.error(f"[SCP] get {source} failed: {exc}")
 
     async def download_file(self, remote_path: str, local_path: Path) -> None:
         """Download one remote regular file to ``local_path``.
