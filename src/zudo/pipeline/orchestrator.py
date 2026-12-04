@@ -35,7 +35,13 @@ class SudoCollectionPipeline:
             ssh=ssh,
             config=config,
             state=CollectionState(output_dir=output_dir),
-            tools=AgentTools(ssh, output_dir, asyncio.Semaphore(config.max_api_concurrency)),
+            tools=AgentTools(
+                ssh,
+                output_dir,
+                asyncio.Semaphore(config.max_api_concurrency),
+                max_tool_output=config.max_tool_output,
+                max_download_bytes=config.max_download_bytes,
+            ),
             agent_semaphore=asyncio.Semaphore(config.agent_concurrency),
             prompts=load_prompts(),
             start_phase=start_phase,
@@ -53,6 +59,7 @@ class SudoCollectionPipeline:
         logger.info(
             f"[AGENT] start phase={start}/{PHASE_COUNT} model={ctx.config.model} "
             f"max_api_concurrency={ctx.config.max_api_concurrency} agent_concurrency={ctx.config.agent_concurrency} "
+            f"max_tool_output={ctx.config.max_tool_output} max_download_bytes={ctx.config.max_download_bytes} "
             f"output={ctx.output_dir}"
         )
         completed: dict[int, Path] = {}  # phase -> agent{n}.md path

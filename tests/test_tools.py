@@ -142,6 +142,7 @@ def test_download_file_serves_local_copies_without_ssh_but_cannot_fetch(tmp_path
         ("", "does not exist on the remote host"),
         (METADATA.replace("Type: file", "Type: directory"), "is a directory, not a file"),
         (METADATA.replace("Size: 9 bytes", "Size: 99999999999 bytes"), "above the"),
+        (METADATA.replace("Size: 9 bytes", "Size:  bytes"), "could not determine the size"),
     ],
 )
 def test_download_file_refuses_without_downloading(tmp_path: Path, metadata: str, message: str) -> None:
@@ -149,6 +150,28 @@ def test_download_file_refuses_without_downloading(tmp_path: Path, metadata: str
     tools = AgentTools(ssh=ssh, output_dir=tmp_path / "out", semaphore=asyncio.Semaphore(1))
     result = json.loads(asyncio.run(tools.execute("download_file", {"path": "/opt/x"})))
     assert result["ok"] is False and message in result["error"]
+    assert ssh.downloads == []
+
+
+def test_tool_output_limit_caps_read_local_file(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    (out / "scripts").mkdir(parents=True)
+    (out / "scripts" / "a.sh").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    tools = AgentTools(ssh=None, output_dir=out, semaphore=asyncio.Semaphore(1), max_tool_output=20)
+    text = asyncio.run(tools.read_local_file("scripts/a.sh"))
+    # A numbered line is 10 characters; two of them need 21 with the separator, so only the first is kept and the
+    # hint says where the model can continue.
+    assert text.splitlines() == [
+        "     1\tone",
+        "...[truncated after line 1 of 3; re-call read_local_file with start=2 to continue]",
+    ]
+
+
+def test_download_limit_refuses_larger_files(tmp_path: Path) -> None:
+    ssh = FakeSSH(metadata=METADATA.replace("Size: 9 bytes", "Size: 20 bytes"))
+    tools = AgentTools(ssh=ssh, output_dir=tmp_path / "out", semaphore=asyncio.Semaphore(1), max_download_bytes=10)
+    result = json.loads(asyncio.run(tools.execute("download_file", {"path": "/opt/x"})))
+    assert result == {"ok": False, "error": "/opt/x is 20 bytes, above the 10-byte limit of download_file"}
     assert ssh.downloads == []
 
 

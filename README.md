@@ -102,6 +102,8 @@ uv run zudo -d ./sudo_backup -s 4
 | `MAX_API_CONCURRENCY` | 1 | 同一时刻向大模型接口发起的请求上限 |
 | `AGENT_CONCURRENCY` | 1 | 并行工作的 Agent 数上限；也是每批落盘的批大小 |
 | `MAX_ITERATIONS` | 30 | 单个 Agent 的最大「思考 → 调工具」轮数 |
+| `MAX_TOOL_OUTPUT` | 20000 | 单次工具调用返回给模型的字符数上限，超出部分被截断 |
+| `MAX_DOWNLOAD_BYTES` | 33554432（32 MiB） | `download_file` 可下载的单个文件大小上限（字节），超过则拒绝下载 |
 | `ZUDO_SSH_KEEPALIVE_INTERVAL` / `ZUDO_SSH_KEEPALIVE_COUNT_MAX` | 30 / 3 | SSH keepalive 参数 |
 | `ZUDO_SSH_RECONNECT_ATTEMPTS` | 3 | 连接断开后的重连次数；重连成功会自动重试一次失败的操作 |
 

@@ -11,15 +11,12 @@ from typing import Any
 
 from loguru import logger
 
+from ..config import DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_TOOL_OUTPUT
 from ..mirror import local_mirror_path, normalize_remote_path
 from ..ssh import AsyncSSH
 
-MAX_TOOL_OUTPUT = 20_000
-# Largest remote file download_file fetches; a sourced script is a few kilobytes.
-MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024
 
-
-def truncate(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
+def truncate(text: str, limit: int = DEFAULT_MAX_TOOL_OUTPUT) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n...[truncated {len(text) - limit} chars]"
@@ -44,8 +41,10 @@ def metadata_command(path: str) -> str:
     )
 
 
-def format_lines(lines: list[str], start: int | None = None, end: int | None = None) -> str:
-    """Line-numbered text of ``lines`` for the 1-based inclusive range ``start``-``end``, capped at MAX_TOOL_OUTPUT.
+def format_lines(
+    lines: list[str], start: int | None = None, end: int | None = None, *, limit: int = DEFAULT_MAX_TOOL_OUTPUT
+) -> str:
+    """Line-numbered text of ``lines`` for the 1-based inclusive range ``start``-``end``, capped at ``limit`` chars.
 
     A capped range ends with a hint naming the line to continue from, so the
     model can request the rest in a follow-up call.
@@ -57,10 +56,10 @@ def format_lines(lines: list[str], start: int | None = None, end: int | None = N
         return f"file has {total} line(s); requested range {first}-{last} is empty"
     numbered = [f"{i:>6}\t{line}" for i, line in enumerate(lines[first - 1 : last], first)]
     text = "\n".join(numbered)
-    if len(text) > MAX_TOOL_OUTPUT:
+    if len(text) > limit:
         kept = 0
         length = 0
-        while kept < len(numbered) and length + len(numbered[kept]) + 1 <= MAX_TOOL_OUTPUT:
+        while kept < len(numbered) and length + len(numbered[kept]) + 1 <= limit:
             length += len(numbered[kept]) + 1
             kept += 1
         shown_last = first + kept - 1
@@ -219,12 +218,23 @@ class AgentTools:
     ``ssh`` is ``None`` in local-only mode (audit without a connection): every
     remote tool then fails with a clear error, and ``read_local_file`` keeps
     working (as does ``download_file`` for files that are already downloaded).
+    ``max_tool_output`` caps the characters one tool result returns to the
+    model; ``max_download_bytes`` is the largest file ``download_file`` fetches.
     """
 
-    def __init__(self, ssh: AsyncSSH | None, output_dir: Path, semaphore: asyncio.Semaphore):
+    def __init__(
+        self,
+        ssh: AsyncSSH | None,
+        output_dir: Path,
+        semaphore: asyncio.Semaphore,
+        max_tool_output: int = DEFAULT_MAX_TOOL_OUTPUT,
+        max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+    ):
         self.ssh = ssh
         self.output_dir = output_dir
         self.semaphore = semaphore
+        self.max_tool_output = max_tool_output
+        self.max_download_bytes = max_download_bytes
         # What download_file fetched so far: remote path -> local copy, plus
         # the metadata and the failure (if any) remembered per path.
         self.downloaded: dict[str, Path] = {}
@@ -236,7 +246,7 @@ class AgentTools:
         if self.ssh is None:
             raise RuntimeError("remote tools are unavailable: no SSH connection in local-only mode")
         results = await self.ssh.execute_root_command((command,))
-        return truncate(results[0][0]) if results else ""
+        return truncate(results[0][0], self.max_tool_output) if results else ""
 
     async def exec_command(self, command: str, as_root: bool = False) -> str:
         if not isinstance(command, str) or not command.strip():
@@ -246,7 +256,7 @@ class AgentTools:
         if self.ssh is None:
             raise RuntimeError("remote tools are unavailable: no SSH connection in local-only mode")
         results = await self.ssh.execute_user_command((command,))
-        return truncate(results[0][0]) if results else ""
+        return truncate(results[0][0], self.max_tool_output) if results else ""
 
     async def list_dir(self, path: str) -> str:
         return await self._run(f"ls -la -- {shlex.quote(path)}")
@@ -267,7 +277,7 @@ class AgentTools:
                 raise ValueError(f"{name} must be a positive integer (1-based line number), got: {value!r}")
         candidate = self._local_path(path)
         lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
-        return format_lines(lines, start, end)
+        return format_lines(lines, start, end, limit=self.max_tool_output)
 
     async def download_file(self, path: str) -> str:
         """Download a remote file to its mirrored local path; returns its metadata and first lines as JSON.
@@ -303,7 +313,7 @@ class AgentTools:
                     "size": local_path.stat().st_size,
                     "cached": cached,
                     "metadata": self._metadata.get(remote_path, ""),
-                    "content": format_lines(lines),
+                    "content": format_lines(lines, limit=self.max_tool_output),
                 },
                 ensure_ascii=False,
             )
@@ -312,7 +322,7 @@ class AgentTools:
         """Probe ``remote_path`` on the host, download it to ``local_path`` and return its metadata.
 
         Nothing is downloaded unless the probe reports an existing regular
-        file within ``MAX_DOWNLOAD_BYTES``.
+        file within ``max_download_bytes``.
         """
         info = await self.read_file_metadata(remote_path)
         if "File:" not in info and not ssh.has_root:
@@ -324,9 +334,13 @@ class AgentTools:
         if metadata_field(info, "Type") == "directory":
             raise RuntimeError(f"{remote_path} is a directory, not a file")
         size = metadata_field(info, "Size").partition(" ")[0]
-        if size.isdigit() and int(size) > MAX_DOWNLOAD_BYTES:
+        if not size.isdigit():
+            # Fail closed: a probe too short to carry the size (e.g. truncated by a tiny max_tool_output) is no proof
+            # that the file fits the limit.
+            raise RuntimeError(f"could not determine the size of {remote_path} on the remote host")
+        if int(size) > self.max_download_bytes:
             raise RuntimeError(
-                f"{remote_path} is {size} bytes, above the {MAX_DOWNLOAD_BYTES}-byte limit of download_file"
+                f"{remote_path} is {size} bytes, above the {self.max_download_bytes}-byte limit of download_file"
             )
         await ssh.download_file(remote_path, local_path)
         return info
