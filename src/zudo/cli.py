@@ -1,18 +1,28 @@
-"""Command-line interface: argument parsing, the SSH connection and the final console summary."""
+"""Command-line interface: argument parsing, the SSH connection, the final console summary and the API check."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
 from .config import AgentConfig
+from .llm import ECHO_WORD, create_client, describe_failure, probe_model
+from .llm.usage import TokenUsage
 from .pipeline import AUDIT_ONLY_PHASE, LLM_PHASES, PHASE_COUNT, CollectionState, run_sudo_collection
 from .reporting.summary import VERDICT_LABELS, ordered_counts, severity_of, verdict_counts
 from .ssh import AsyncSSH
+
+if TYPE_CHECKING:
+    from openai.types.completion_usage import CompletionUsage
+
+# Seconds the API check waits for the reply; the SDK default is 600.
+CHECK_TIMEOUT = 60.0
+# Longest reply the API check logs; the rest of a longer one is cut off.
+MAX_REPLY_CHARS = 200
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -161,6 +171,83 @@ def main() -> None:
     validate_args(parser, args)
     configure_logger(args.verbose)
     sys.exit(asyncio.run(run(args)))
+
+
+def _positive_seconds(text: str) -> float:
+    value = float(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return value
+
+
+def create_check_parser() -> argparse.ArgumentParser:
+    """Create the argument parser for the check command."""
+    parser = argparse.ArgumentParser(
+        prog="check",
+        description="Check that the OpenAI-compatible endpoint and model configured for zudo answer a "
+        "chat-completions request (exit code 0 = OK, 1 = failed)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Reads OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL from .env
+  uv run check
+        """,
+    )
+    parser.add_argument(
+        "--timeout",
+        type=_positive_seconds,
+        default=CHECK_TIMEOUT,
+        help=f"Seconds to wait for the reply (default: {CHECK_TIMEOUT:g})",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable DEBUG logging")
+    return parser
+
+
+def log_probe_usage(usage: CompletionUsage | None) -> None:
+    """Log the token usage of the API check's response."""
+    if usage is None:
+        logger.warning("The response carried no token usage")
+        return
+    tokens = TokenUsage()
+    tokens.add(usage)
+    parts = [f"prompt={tokens.prompt_tokens}", f"completion={tokens.completion_tokens}", f"total={tokens.total_tokens}"]
+    if tokens.cached_tokens:
+        parts.append(f"cached={tokens.cached_tokens}")
+    if tokens.reasoning_tokens:
+        parts.append(f"reasoning={tokens.reasoning_tokens}")
+    logger.info(f"Tokens: {', '.join(parts)}")
+
+
+async def run_check(args: argparse.Namespace) -> int:
+    """Probe the model configured in the environment and log the outcome (no SSH); returns the exit code."""
+    config = AgentConfig.from_env()
+    if not config.api_key:
+        logger.error("API check failed: OPENAI_API_KEY is not set (export it or put it in .env)")
+        return 1
+    logger.info(f"Checking model {config.model} at {config.base_url or 'the OpenAI default endpoint'}")
+    try:
+        # No retries, so the first failure is the answer; the client is closed afterwards.
+        async with create_client(config, timeout=args.timeout, max_retries=0) as client:
+            reply = await probe_model(client, config.model)
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        logger.error(f"API check failed: {describe_failure(exc)}")
+        return 1
+    shown = reply.content[:MAX_REPLY_CHARS] + ("..." if len(reply.content) > MAX_REPLY_CHARS else "")
+    logger.info(f"Reply ({reply.seconds:.2f} s): {shown!r}")
+    log_probe_usage(reply.usage)
+    if ECHO_WORD.lower() not in reply.content.lower():
+        logger.warning(
+            f"The reply does not contain {ECHO_WORD!r}: the endpoint answers, but the model ignored the instruction"
+        )
+    logger.info("API check passed")
+    return 0
+
+
+def check_main() -> None:
+    """Entry point for the check command."""
+    args = create_check_parser().parse_args()
+    configure_logger(args.verbose)
+    sys.exit(asyncio.run(run_check(args)))
 
 
 if __name__ == "__main__":

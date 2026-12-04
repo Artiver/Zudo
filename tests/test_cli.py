@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx2
 import pytest
 from loguru import logger
+from openai import AuthenticationError
 
-from zudo.cli import create_parser, log_summary, main, validate_args
+from zudo.cli import create_check_parser, create_parser, log_summary, main, run_check, validate_args
 from zudo.pipeline.context import CollectionState
 from zudo.pipeline.phase import AUDIT_ONLY_PHASE
 
@@ -110,3 +114,124 @@ def test_log_summary_without_findings_still_logs_errors(logs: list[str]) -> None
     text = "\n".join(logs)
     assert "no privilege-escalation findings" in text
     assert "Errors (1)" in text and "boom" in text
+
+
+class _CheckClient:
+    """Stands in for the AsyncOpenAI client the API check builds: an async context manager with one fixed answer."""
+
+    def __init__(self, outcome: object) -> None:
+        self.outcome = outcome
+        self.closed = False
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **_: object) -> object:
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+    async def __aenter__(self) -> _CheckClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        self.closed = True
+
+
+def _reply(content: str, usage: object | None = None) -> SimpleNamespace:
+    """One fake chat-completion response."""
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))], usage=usage)
+
+
+def _patch_check(monkeypatch: pytest.MonkeyPatch, outcome: object) -> tuple[_CheckClient, list[dict]]:
+    """Point the API check at a fake client answering with ``outcome``; the environment names a fixed endpoint.
+
+    Returns the client and the keyword options every ``create_client`` call received.
+    """
+    client = _CheckClient(outcome)
+    options: list[dict] = []
+
+    def factory(config: object, **kwargs: object) -> _CheckClient:
+        options.append(kwargs)
+        return client
+
+    monkeypatch.setattr("zudo.cli.create_client", factory)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "my-model")
+    return client, options
+
+
+def test_check_parser_defaults() -> None:
+    args = create_check_parser().parse_args([])
+    assert args.timeout == 60 and args.verbose is False
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "soon"])
+def test_check_rejects_a_timeout_that_is_not_positive(value: str) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        create_check_parser().parse_args(["--timeout", value])
+    assert excinfo.value.code == 2
+
+
+def test_run_check_reports_the_reply_and_passes(monkeypatch: pytest.MonkeyPatch, logs: list[str], usage_block) -> None:
+    client, options = _patch_check(monkeypatch, _reply("OK", usage_block(8, 1, cached=3)))
+    args = create_check_parser().parse_args(["--timeout", "5"])
+
+    assert asyncio.run(run_check(args)) == 0
+
+    assert options == [{"timeout": 5.0, "max_retries": 0}]
+    assert client.closed
+    text = "\n".join(logs)
+    assert "INFO Checking model my-model at https://example.invalid/v1" in text
+    assert "INFO Reply (" in text and "'OK'" in text
+    assert "INFO Tokens: prompt=8, completion=1, total=9, cached=3" in text
+    assert "INFO API check passed" in text
+
+
+def test_run_check_cuts_off_a_long_reply_and_tolerates_a_missing_usage_block(
+    monkeypatch: pytest.MonkeyPatch, logs: list[str]
+) -> None:
+    _patch_check(monkeypatch, _reply("x" * 250))
+
+    assert asyncio.run(run_check(create_check_parser().parse_args([]))) == 0
+
+    text = "\n".join(logs)
+    assert "'" + "x" * 200 + "...'" in text and "x" * 201 not in text
+    assert "WARNING The response carried no token usage" in text
+    assert "Tokens:" not in text
+
+
+def test_run_check_passes_with_a_warning_when_the_reply_lacks_the_echo_word(
+    monkeypatch: pytest.MonkeyPatch, logs: list[str]
+) -> None:
+    _patch_check(monkeypatch, _reply("Sure thing!"))
+
+    assert asyncio.run(run_check(create_check_parser().parse_args([]))) == 0
+
+    text = "\n".join(logs)
+    assert "WARNING The reply does not contain 'OK'" in text
+    assert "INFO API check passed" in text
+
+
+def test_run_check_fails_with_the_cause_and_a_hint(monkeypatch: pytest.MonkeyPatch, logs: list[str]) -> None:
+    request = httpx2.Request("POST", "https://example.invalid/v1/chat/completions")
+    error = AuthenticationError(
+        "Error code: 401 - invalid api key", response=httpx2.Response(401, request=request), body=None
+    )
+    client, _ = _patch_check(monkeypatch, error)
+
+    assert asyncio.run(run_check(create_check_parser().parse_args([]))) == 1
+
+    assert client.closed
+    text = "\n".join(logs)
+    assert "ERROR API check failed: AuthenticationError: Error code: 401 - invalid api key — OPENAI_API_KEY" in text
+    assert "API check passed" not in text
+
+
+def test_run_check_fails_without_an_api_key(monkeypatch: pytest.MonkeyPatch, logs: list[str]) -> None:
+    _patch_check(monkeypatch, _reply("OK"))
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setattr("zudo.cli.create_client", lambda *_, **__: pytest.fail("no client must be built"))
+
+    assert asyncio.run(run_check(create_check_parser().parse_args([]))) == 1
+
+    assert "ERROR API check failed: OPENAI_API_KEY is not set" in "\n".join(logs)

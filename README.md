@@ -107,17 +107,29 @@ uv run zudo -d ./sudo_backup -s 4
 | `ZUDO_SSH_KEEPALIVE_INTERVAL` / `ZUDO_SSH_KEEPALIVE_COUNT_MAX` | 30 / 3 | SSH keepalive 参数 |
 | `ZUDO_SSH_RECONNECT_ATTEMPTS` | 3 | 连接断开后的重连次数；重连成功会自动重试一次失败的操作 |
 
+### 检查 API 是否可用
+
+`check` 用同一套 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` 配置，向模型发送一条最小的对话请求（不带工具、不限制 Token，和阶段 2 的请求一样，同样忽略系统代理），并输出耗时、模型回复和 Token 用量：
+
+```bash
+uv run check                 # 退出码 0 表示模型正常响应，1 表示失败
+uv run check --timeout 120   # 等待回复的秒数，默认 60
+```
+
+请求失败时退出码为 1，并给出原因和排查提示：密钥无效（401）、无权使用该模型（403）、地址或模型名不存在（404）、额度用尽或被限流（429）、超时、无法连接等。响应里没有消息内容也算失败；模型有回复但没有按要求原样返回 `OK` 时只输出警告，仍视为通过。
+
 ## 项目结构
 
 ```
 src/zudo/
-├── cli.py                 # 命令行：参数解析、建立 SSH 连接、输出最终摘要
+├── cli.py                 # 命令行：参数解析、建立 SSH 连接、输出最终摘要；check 入口
 ├── config.py              # AgentConfig（环境变量）与 load_prompts（YAML）
 ├── prompts/prompts.yaml   # analyze_sudoers / audit_script / judge 三个 Agent 的 system / user 提示词
 ├── ssh.py                 # AsyncSSH：密码登录、SOCKS5 代理、su 提权、scp、断线重连
 ├── mirror.py              # 远程路径的校验与规范化，及其本地镜像路径（<输出目录>/zudo/<远程路径>）
 ├── llm/                   # 与大模型相关的一切
 │   ├── client.py          #   AsyncOpenAI 客户端（忽略系统代理）
+│   ├── health.py          #   接口检查：向模型发一条最小请求，归类失败原因
 │   ├── runner.py          #   AgentRunner：通用的 tool-calling 对话循环
 │   ├── usage.py           #   TokenUsage / UsageLedger：按阶段、按 Agent 累加 Token 用量
 │   ├── tools.py           #   暴露给 Agent 的工具 schema 与执行
