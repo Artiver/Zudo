@@ -1,8 +1,9 @@
 """Asynchronous SSH transport to the target host.
 
 Password login (optionally through a SOCKS5 proxy), command execution as the
-login user or as root via ``su``, scp downloads, and automatic reconnect with a
-single retry when the connection drops mid-operation.
+login user or as root via ``su``, scp downloads of whole directories or single
+files (staged as root when the login user cannot read them), and automatic
+reconnect with a single retry when the connection drops mid-operation.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import base64
 import contextlib
 import functools
 import os
+import posixpath
+import re
 import shlex
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -21,6 +24,8 @@ import aiosocks
 import asyncssh
 from loguru import logger
 
+from .mirror import PART_SUFFIX, STAGING_PREFIX
+
 # Keepalive: periodically send a heartbeat on idle connections so middleboxes /
 # sshd don't drop the long-lived pipeline connection during slow audit phases.
 SSH_KEEPALIVE_INTERVAL = int(os.getenv("ZUDO_SSH_KEEPALIVE_INTERVAL", "30"))
@@ -29,6 +34,9 @@ SSH_RECONNECT_ATTEMPTS = int(os.getenv("ZUDO_SSH_RECONNECT_ATTEMPTS", "3"))
 
 # Connection-level errors that warrant tearing the connection down and reconnecting.
 RECONNECT_EXCEPTIONS = (asyncssh.Error, ConnectionError, OSError, EOFError)
+
+# Only a staging dir name the staging command printed (matching this pattern) is ever removed recursively.
+STAGING_DIR_RE = re.compile(re.escape(STAGING_PREFIX) + r"[A-Za-z0-9]+")
 
 CommandResult = tuple[str, str]  # (stdout, stderr)
 
@@ -135,6 +143,11 @@ class AsyncSSH:
             self._close()
             logger.debug(f"[SSH] [LOGOUT] [{self.ssh_ip}]")
         self.sock = None
+
+    @property
+    def has_root(self) -> bool:
+        """Whether commands can run as root: ``su`` credentials were given, or the login user is root itself."""
+        return bool(self.root_name and self.root_pass) or self._is_root_session
 
     # --- connection management ---------------------------------------------------------------
 
@@ -260,3 +273,95 @@ class AsyncSSH:
                 await self._download(source, dest)
             except Exception as exc:  # noqa: BLE001 - one failure must not abort the batch
                 logger.error(f"[SCP] get {source} failed: {exc}")
+
+    async def download_file(self, remote_path: str, local_path: Path) -> None:
+        """Download one remote regular file to ``local_path``.
+
+        The file is first fetched directly as the login user. When that fails
+        — typically a root-owned file the login user cannot read — it is copied
+        as root into a fresh private staging dir under ``/tmp`` (random name,
+        mode 0700), that dir is handed over to the login user, the copy is
+        fetched from there and the staging dir is removed again. Either way the
+        data lands in ``<local_path>.part`` first and is renamed into place
+        only once the copy is complete, so an interrupted download is never
+        mistaken for a finished one.
+
+        Raises ``RuntimeError`` naming the reason when neither way succeeds.
+        """
+        part = local_path.with_name(local_path.name + PART_SUFFIX)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            await self._fetch(remote_path, part)
+            part.replace(local_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                part.unlink(missing_ok=True)
+            raise
+        logger.info(f"[SCP] got {remote_path} [{self.ssh_ip}]")
+
+    async def _fetch(self, remote_path: str, dest: Path) -> None:
+        """Fetch ``remote_path`` to ``dest``: directly, or through a staging dir when only root can read it."""
+        try:
+            await self._fetch_direct(remote_path, dest)
+        except Exception as direct_exc:  # noqa: BLE001 - whatever went wrong, a staged copy may still work
+            logger.debug(f"[SCP] direct get {remote_path} failed ({direct_exc}); staging a copy as root instead")
+            await self._fetch_staged(remote_path, dest, direct_exc)
+
+    async def _fetch_direct(self, remote_path: str, dest: Path) -> None:
+        """Fetch ``remote_path`` as the login user.
+
+        Deliberately not wrapped in :func:`_retry_on_disconnect`: a permission
+        problem is an ``asyncssh.Error`` too, and would needlessly tear the
+        connection down before the staged download runs.
+        """
+        conn = await self._connection()
+        await asyncssh.scp((conn, remote_path), dest, preserve=False)
+
+    async def _fetch_staged(self, remote_path: str, dest: Path, direct_exc: Exception) -> None:
+        """Fetch ``remote_path`` through a private staging dir created as root; the dir is always removed again."""
+        unreadable = f"{remote_path} is not readable by {self.username} ({direct_exc})"
+        if not self.has_root:
+            raise RuntimeError(f"{unreadable}, and no root credentials are available to stage a copy")
+        stdout, stderr = (await self.execute_root_command((self._staging_command(remote_path),)))[0]
+        staging_dir = stdout.strip()
+        if not STAGING_DIR_RE.fullmatch(staging_dir):
+            reason = stderr.strip() or stdout.strip() or "no output"
+            raise RuntimeError(f"{unreadable}, and staging a copy as root failed: {reason}")
+        logger.info(f"[SCP] staged {remote_path} in {staging_dir} [{self.ssh_ip}]")
+        try:
+            await self._download(f"{staging_dir}/{remote_path.lstrip('/')}", dest)
+        except Exception as exc:
+            raise RuntimeError(f"{unreadable}, and fetching the staged copy failed: {exc}") from exc
+        finally:
+            await self.remove_staging_dir(staging_dir)
+
+    def _staging_command(self, remote_path: str) -> str:
+        """The root command that copies ``remote_path`` into a new private staging dir and prints that dir.
+
+        The dir is created by ``mktemp -d`` (random name, mode 0700) and handed
+        to the login user with ``chown -R``, which is what makes the copy
+        downloadable: only the login user can open an scp session. The copy
+        dereferences symbolic links, since the login user could not follow a
+        link into a root-only file. Working relative to the staging dir
+        (``cd``) keeps the mirrored path out of a string the shell expands.
+        """
+        relative = remote_path.lstrip("/")
+        user = self.username
+        steps = [f"d=$(mktemp -d {shlex.quote(STAGING_PREFIX + 'XXXXXXXX')})", 'cd "$d"']
+        if parent := posixpath.dirname(relative):
+            steps.append(f"mkdir -p -- {shlex.quote(parent)}")
+        steps.append(f'cp -a -- "$(readlink -f -- {shlex.quote(remote_path)})" {shlex.quote(relative)}')
+        steps.append(f"chown -R {user}:$(id {user} -gn) .")
+        steps.append("printf '%s\\n' \"$d\"")
+        return " && ".join(steps)
+
+    async def remove_staging_dir(self, staging_dir: str) -> None:
+        """Delete ``staging_dir`` on the host.
+
+        A failure is logged instead of raised, so the cleanup can never mask
+        the outcome of the download it belongs to.
+        """
+        try:
+            await self.execute_root_command((f"rm -rf -- {shlex.quote(staging_dir)}",))
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+            logger.warning(f"[SSH] could not remove staging dir {staging_dir} [{self.ssh_ip}]: {exc}")

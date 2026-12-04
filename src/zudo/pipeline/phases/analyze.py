@@ -20,6 +20,7 @@ from typing import Any
 
 from loguru import logger
 
+from ...llm.tools import metadata_field
 from ...reporting import load_phase_result, phase_json_path, render_analyze, save_phase_result
 from ..context import PipelineContext
 from ..phase import AgentPhase, completion_status, run_batched
@@ -80,14 +81,6 @@ def index_escalations(
 # --- remote script verification ----------------------------------------------------------------
 
 
-def _metadata_field(info: str, name: str) -> str:
-    """The value of ``name:`` in a read_file_metadata report, or ``""`` when absent."""
-    for line in info.splitlines():
-        if line.startswith(f"{name}:"):
-            return line[len(name) + 1 :].strip()
-    return ""
-
-
 async def _read_metadata(ctx: PipelineContext, path: str) -> str:
     """``read_file_metadata`` output for ``path``; ``""`` when the probe fails or the path is missing."""
     try:
@@ -106,7 +99,7 @@ async def _resolve_symlink(ctx: PipelineContext, path: str, info: str) -> str:
     probe; it is then resolved with ``readlink -f``.
     """
     quoted = shlex.quote(path)
-    if _metadata_field(info, "Mode").startswith("l"):
+    if metadata_field(info, "Mode").startswith("l"):
         command = f"readlink -f {quoted} || true"
     else:
         command = f"[ -L {quoted} ] && readlink -f {quoted} || true"
@@ -145,7 +138,7 @@ async def collect_script_metadata(
             info = await _read_metadata(ctx, path)
             if not info:
                 return ScriptProbe(path, reason=MISSING_ON_REMOTE)
-            if _metadata_field(info, "Type") == "directory":
+            if metadata_field(info, "Type") == "directory":
                 return ScriptProbe(
                     path, reason="is a directory on the remote host — no single script file to verify or download"
                 )
@@ -155,7 +148,7 @@ async def collect_script_metadata(
             real_info = await _read_metadata(ctx, real_path)
             if not real_info:
                 return ScriptProbe(path, reason=MISSING_ON_REMOTE)
-            if _metadata_field(real_info, "Type") == "directory":
+            if metadata_field(real_info, "Type") == "directory":
                 return ScriptProbe(
                     path, reason="is a symbolic link to a directory — no single script file to verify or download"
                 )

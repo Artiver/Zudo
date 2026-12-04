@@ -5,7 +5,9 @@ file's findings (each with its PoC) and verifies on the remote host whether
 the trigger preconditions actually hold — e.g. a PoC that requires the sudo
 user to create a file in a directory is only exploitable when that directory
 is user-writable, which the agent confirms with the read-only remote tools.
-Every finding gets a ``judge`` verdict attached: ``confirmed`` (触发条件在真实环境成立) /
+Scripts (and the files they source) that have no local copy yet are fetched
+on demand with ``download_file``. Every finding gets a ``judge`` verdict
+attached: ``confirmed`` (触发条件在真实环境成立) /
 ``refuted`` (不成立) / ``uncertain`` (无法验证). Judge agents need the SSH
 connection; results are flushed to agent5.json / agent5.md / judge_report.json
 after every batch.
@@ -32,7 +34,7 @@ from ..phase import AgentPhase, completion_status, run_batched
 
 JUDGE_REPORT = "judge_report.json"
 JUDGE_PROMPT = "judge"
-JUDGE_TOOLS = frozenset({"read_local_file", "read_file_metadata", "read_file", "list_dir", "namei"})
+JUDGE_TOOLS = frozenset({"read_local_file", "read_file_metadata", "read_file", "list_dir", "namei", "download_file"})
 VERDICTS = ("confirmed", "refuted", "uncertain")
 SEVERITIES = ("high", "medium", "low")
 JUDGE_FIELDS = ("verdict", "severity_adjusted", "preconditions", "call_chain", "evidence", "reasoning")
@@ -149,6 +151,7 @@ class JudgePhase(AgentPhase):
 
         def after_batch(batch: Sequence[tuple[str, list[int]]], is_final: bool, failed: int) -> None:
             files_judged.extend(path for path, _ in batch)
+            self.collect_downloads()
             self._flush(files_judged, total, failed, final=is_final)
 
         failed = await run_batched(

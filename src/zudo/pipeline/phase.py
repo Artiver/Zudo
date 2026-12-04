@@ -63,6 +63,18 @@ class Phase(ABC):
         metadata = ctx.script_metadata.get(path, "（未采集到该文件的元数据）")
         return rules, metadata
 
+    def collect_downloads(self) -> None:
+        """Register the files agents fetched with ``download_file`` so far.
+
+        Each new file joins ``ctx.downloaded`` and the manifest's file list,
+        like the files of the phase-3 batch download.
+        """
+        ctx = self.ctx
+        for remote, local in ctx.tools.downloaded.items():
+            if remote not in ctx.downloaded:
+                ctx.downloaded[remote] = local
+                ctx.state.add_file(remote, local)
+
     @abstractmethod
     async def execute(self) -> tuple[dict[str, Any], str] | None:
         """Run the phase; return (agent{n}.json data, agent{n}.md body), or ``None`` to skip saving."""

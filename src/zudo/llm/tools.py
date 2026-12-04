@@ -11,15 +11,67 @@ from typing import Any
 
 from loguru import logger
 
+from ..mirror import local_mirror_path, normalize_remote_path
 from ..ssh import AsyncSSH
 
 MAX_TOOL_OUTPUT = 20_000
+# Largest remote file download_file fetches; a sourced script is a few kilobytes.
+MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024
 
 
 def truncate(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n...[truncated {len(text) - limit} chars]"
+
+
+def metadata_field(info: str, name: str) -> str:
+    """The value of ``name:`` in a read_file_metadata report, or ``""`` when absent."""
+    for line in info.splitlines():
+        if line.startswith(f"{name}:"):
+            return line[len(name) + 1 :].strip()
+    return ""
+
+
+def metadata_command(path: str) -> str:
+    """The shell snippet behind read_file_metadata; it runs as root or as the login user alike."""
+    quoted = shlex.quote(path)
+    return (
+        f'f={quoted}; {{ [ -f "$f" ] && t=file || {{ [ -d "$f" ] && t=directory; }}; }} && '
+        f"printf 'File: %s\\nType: %s\\nOwner: %s:%s\\nSize: %s bytes\\nMode: %s\\nAttrs: %s\\n' "
+        f'"$f" "$t" "$(stat -c %U "$f")" "$(stat -c %G "$f")" "$(stat -c %s "$f")" '
+        f'"$(stat -c %A "$f")" "$(lsattr -d "$f" 2>/dev/null | cut -d\' \' -f1)" || true'
+    )
+
+
+def format_lines(lines: list[str], start: int | None = None, end: int | None = None) -> str:
+    """Line-numbered text of ``lines`` for the 1-based inclusive range ``start``-``end``, capped at MAX_TOOL_OUTPUT.
+
+    A capped range ends with a hint naming the line to continue from, so the
+    model can request the rest in a follow-up call.
+    """
+    total = len(lines)
+    first = 1 if start is None else min(start, total + 1)
+    last = total if end is None else min(end, total)
+    if first > last:
+        return f"file has {total} line(s); requested range {first}-{last} is empty"
+    numbered = [f"{i:>6}\t{line}" for i, line in enumerate(lines[first - 1 : last], first)]
+    text = "\n".join(numbered)
+    if len(text) > MAX_TOOL_OUTPUT:
+        kept = 0
+        length = 0
+        while kept < len(numbered) and length + len(numbered[kept]) + 1 <= MAX_TOOL_OUTPUT:
+            length += len(numbered[kept]) + 1
+            kept += 1
+        shown_last = first + kept - 1
+        return (
+            "\n".join(numbered[:kept])
+            + f"\n...[truncated after line {shown_last} of {total}; "
+            + f"re-call read_local_file with start={shown_last + 1} to continue]"
+        )
+    if not (start is None and end is None):
+        text = f"[lines {first}-{last} of {total}]\n" + text
+    return text
 
 
 def parse_arguments(raw: str | None) -> dict[str, Any]:
@@ -105,6 +157,23 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "download_file",
+            "description": (
+                "Download a remote file into the local output directory, mirroring its absolute path "
+                "(/opt/a/b.sh -> zudo/opt/a/b.sh). Returns the file's remote metadata, its local path and its "
+                "first lines; an already-downloaded file is served from the local copy without touching the host. "
+                "Read further lines with read_local_file, which accepts relative_path as given here."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Absolute remote file path."}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "read_file_metadata",
             "description": (
                 "Read metadata of a remote file or directory: type (file/directory), owner (user:group), "
@@ -148,13 +217,20 @@ class AgentTools:
     """Executes the tools exposed to the LLM agents.
 
     ``ssh`` is ``None`` in local-only mode (audit without a connection): every
-    remote tool then fails with a clear error, and ``read_local_file`` keeps working.
+    remote tool then fails with a clear error, and ``read_local_file`` keeps
+    working (as does ``download_file`` for files that are already downloaded).
     """
 
     def __init__(self, ssh: AsyncSSH | None, output_dir: Path, semaphore: asyncio.Semaphore):
         self.ssh = ssh
         self.output_dir = output_dir
         self.semaphore = semaphore
+        # What download_file fetched so far: remote path -> local copy, plus
+        # the metadata and the failure (if any) remembered per path.
+        self.downloaded: dict[str, Path] = {}
+        self._metadata: dict[str, str] = {}
+        self._download_errors: dict[str, str] = {}
+        self._download_locks: dict[str, asyncio.Lock] = {}
 
     async def _run(self, command: str) -> str:
         if self.ssh is None:
@@ -191,38 +267,76 @@ class AgentTools:
                 raise ValueError(f"{name} must be a positive integer (1-based line number), got: {value!r}")
         candidate = self._local_path(path)
         lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
-        total = len(lines)
-        first = 1 if start is None else min(start, total + 1)
-        last = total if end is None else min(end, total)
-        if first > last:
-            return f"file has {total} line(s); requested range {first}-{last} is empty"
-        numbered = [f"{i:>6}\t{line}" for i, line in enumerate(lines[first - 1 : last], first)]
-        text = "\n".join(numbered)
-        if len(text) > MAX_TOOL_OUTPUT:
-            kept = 0
-            length = 0
-            while kept < len(numbered) and length + len(numbered[kept]) + 1 <= MAX_TOOL_OUTPUT:
-                length += len(numbered[kept]) + 1
-                kept += 1
-            shown_last = first + kept - 1
-            text = (
-                "\n".join(numbered[:kept])
-                + f"\n...[truncated after line {shown_last} of {total}; "
-                + f"re-call read_local_file with start={shown_last + 1} to continue]"
+        return format_lines(lines, start, end)
+
+    async def download_file(self, path: str) -> str:
+        """Download a remote file to its mirrored local path; returns its metadata and first lines as JSON.
+
+        The remote path is mirrored under ``<output_dir>/zudo/`` — the layout
+        of the phase-3 batch download — so every later call, from any agent,
+        is served from the local copy instead of the host. The file is probed
+        first: a missing path, a directory or an oversized file is refused
+        with a clear error and never downloaded.
+        """
+        remote_path = normalize_remote_path(path)
+        local_path = local_mirror_path(self.output_dir, remote_path)
+        async with self._lock(remote_path):
+            if error := self._download_errors.get(remote_path):
+                raise RuntimeError(error)
+            cached = local_path.is_file()
+            if not cached:
+                if self.ssh is None:
+                    raise RuntimeError("remote tools are unavailable: no SSH connection in local-only mode")
+                try:
+                    self._metadata[remote_path] = await self._fetch(self.ssh, remote_path, local_path)
+                except Exception as exc:
+                    self._download_errors[remote_path] = str(exc)
+                    raise
+            self.downloaded.setdefault(remote_path, local_path)
+            lines = local_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return json.dumps(
+                {
+                    "ok": True,
+                    "remote_path": remote_path,
+                    "relative_path": local_path.relative_to(self.output_dir).as_posix(),
+                    "local_path": str(local_path),
+                    "size": local_path.stat().st_size,
+                    "cached": cached,
+                    "metadata": self._metadata.get(remote_path, ""),
+                    "content": format_lines(lines),
+                },
+                ensure_ascii=False,
             )
-        elif not (start is None and end is None):
-            text = f"[lines {first}-{last} of {total}]\n" + text
-        return text
+
+    async def _fetch(self, ssh: AsyncSSH, remote_path: str, local_path: Path) -> str:
+        """Probe ``remote_path`` on the host, download it to ``local_path`` and return its metadata.
+
+        Nothing is downloaded unless the probe reports an existing regular
+        file within ``MAX_DOWNLOAD_BYTES``.
+        """
+        info = await self.read_file_metadata(remote_path)
+        if "File:" not in info and not ssh.has_root:
+            # Without root credentials the probe above ran nowhere: repeat it as the login user.
+            results = await ssh.execute_user_command((metadata_command(remote_path),))
+            info = truncate(results[0][0]) if results else ""
+        if "File:" not in info:
+            raise RuntimeError(f"{remote_path} does not exist on the remote host")
+        if metadata_field(info, "Type") == "directory":
+            raise RuntimeError(f"{remote_path} is a directory, not a file")
+        size = metadata_field(info, "Size").partition(" ")[0]
+        if size.isdigit() and int(size) > MAX_DOWNLOAD_BYTES:
+            raise RuntimeError(
+                f"{remote_path} is {size} bytes, above the {MAX_DOWNLOAD_BYTES}-byte limit of download_file"
+            )
+        await ssh.download_file(remote_path, local_path)
+        return info
+
+    def _lock(self, remote_path: str) -> asyncio.Lock:
+        """The download lock of ``remote_path``: concurrent requests for one file wait for a single download."""
+        return self._download_locks.setdefault(remote_path, asyncio.Lock())
 
     async def read_file_metadata(self, path: str) -> str:
-        quoted = shlex.quote(path)
-        cmd = (
-            f'f={quoted}; {{ [ -f "$f" ] && t=file || {{ [ -d "$f" ] && t=directory; }}; }} && '
-            f"printf 'File: %s\\nType: %s\\nOwner: %s:%s\\nSize: %s bytes\\nMode: %s\\nAttrs: %s\\n' "
-            f'"$f" "$t" "$(stat -c %U "$f")" "$(stat -c %G "$f")" "$(stat -c %s "$f")" '
-            f'"$(stat -c %A "$f")" "$(lsattr -d "$f" 2>/dev/null | cut -d\' \' -f1)" || true'
-        )
-        return await self._run(cmd)
+        return await self._run(metadata_command(path))
 
     async def namei(self, path: str) -> str:
         return await self._run(f"namei -l {shlex.quote(path)} || true")

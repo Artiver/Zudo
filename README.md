@@ -11,7 +11,7 @@
 | 1 | Discovery | 从 `/etc/sudoers` 和 `/etc/sudoers.d` 出发，解析 `#include` / `#includedir` / `@include` / `@includedir` 指令递归下载全部 sudoers 配置 | `agent1.json` / `agent1.md` |
 | 2 | Analyze | 每份配置一个 Agent（不带工具），逐条规则提取提权路径、提权脚本与执行命令（见下表）；随后在远端用 `read_file_metadata` 确认脚本存在（解析符号链接、剔除目录） | `agent2.json` / `agent2.md` |
 | 3 | Download | 以 root 把目标脚本镜像到 `/tmp/zudo/<原路径>`，一次 scp 拉回本地，随后清理远端暂存目录 | `agent3.json` / `agent3.md` |
-| 4 | Audit | 每个下载的 `*.sh` / `*.py` 脚本一个 Agent，结合引用它的 sudoers 规则（含提权路径与执行命令）和文件元数据分析提权风险，输出结构化发现（含 POC） | `agent4.json` / `agent4.md` / `audit_report.json` |
+| 4 | Audit | 每个下载的 `*.sh` / `*.py` 脚本一个 Agent，结合引用它的 sudoers 规则（含提权路径与执行命令）和文件元数据分析提权风险，输出结构化发现（含 POC）；脚本引用的其他文件（如被 source 的文件）由 Agent 按需用 `download_file` 按原路径下载到 `zudo/`，之后所有 Agent 都读这一份本地副本 | `agent4.json` / `agent4.md` / `audit_report.json` |
 | 5 | Judge | 每个有发现的文件一个 Agent，用只读工具在真实主机上验证 POC 的前置条件和调用链，给出 `confirmed` / `refuted` / `uncertain` 判定 | `agent5.json` / `agent5.md` / `judge_report.json` |
 
 每次运行结束还会写一份汇总 `manifest.json`（下载文件清单及 SHA-256、全部发现、错误、各阶段 Token 用量）。
@@ -113,6 +113,7 @@ src/zudo/
 ├── config.py              # AgentConfig（环境变量）与 load_prompts（YAML）
 ├── prompts/prompts.yaml   # analyze_sudoers / audit_script / judge 三个 Agent 的 system / user 提示词
 ├── ssh.py                 # AsyncSSH：密码登录、SOCKS5 代理、su 提权、scp、断线重连
+├── mirror.py              # 远程路径的校验与规范化，及其本地镜像路径（<输出目录>/zudo/<远程路径>）
 ├── llm/                   # 与大模型相关的一切
 │   ├── client.py          #   AsyncOpenAI 客户端（忽略系统代理）
 │   ├── runner.py          #   AgentRunner：通用的 tool-calling 对话循环
@@ -131,7 +132,7 @@ src/zudo/
     └── templates/*.mako
 ```
 
-依赖方向：`cli → pipeline → {llm, reporting, ssh, config}`，`reporting` 不在运行时依赖 `pipeline`。
+依赖方向：`cli → pipeline → {llm, reporting, ssh, config, mirror}`，`reporting` 不在运行时依赖 `pipeline`。
 
 ## 开发
 
@@ -145,7 +146,7 @@ Agent 的提示词在 `src/zudo/prompts/prompts.yaml`，报告版式在 `src/zud
 
 ## 安全说明
 
-- 工具只暴露只读能力（`read_file` / `read_file_metadata` / `list_dir` / `namei` / `read_local_file`），提示词中明确禁止任何写操作；采集阶段的远端写入仅限 `/tmp/zudo` 暂存目录，并在下载后立即删除。
+- 除 `download_file` 外，工具只暴露只读能力（`read_file` / `read_file_metadata` / `list_dir` / `namei` / `read_local_file`），提示词中明确禁止任何写操作。远端写入仅限暂存目录，且都在下载后立即删除：阶段 3 的 `/tmp/zudo`，以及 `download_file` 在登录用户无权读取文件时创建的随机私有目录 `/tmp/zudo.XXXXXXXX`（权限 0700，属主改为登录用户）。登录用户本来就能读取的文件直接 scp，不会在远端留下任何内容。若进程在暂存之后被强制终止，远端可能残留一个这样的目录。
 - root 密码通过 `su` 的标准输入传递，不会出现在远端主机的 `ps` 输出和审计日志中。
 - SSH 连接使用 `known_hosts=None`（不校验主机密钥），适合内网临时主机；在不可信网络中请自行评估中间人风险。
 - 本工具仅可用于获得授权的主机。

@@ -3,8 +3,11 @@
 Every downloaded shell/python script (``*.sh`` / ``*.py``) gets its own audit
 agent that analyzes it for privilege escalation risks when executed under
 sudo, with the sudoers rules referencing it and its file metadata as context.
-Agents run in batches bounded by ``agent_concurrency``; findings are flushed to
-agent4.json / agent4.md / audit_report.json after every batch.
+Files a script sources are fetched on demand with ``download_file`` (mirrored
+under ``zudo/<remote path>``, so every agent reads the same local copy) and
+registered like the phase-3 downloads. Agents run in batches bounded by
+``agent_concurrency``; findings are flushed to agent4.json / agent4.md /
+audit_report.json after every batch.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ AUDIT_PROMPT = "audit_script"
 SCRIPT_SUFFIXES = (".sh", ".py")
 # Remote tools are only exposed when a connection is open (``-s 4`` runs locally).
 LOCAL_TOOLS = frozenset({"read_local_file"})
-REMOTE_TOOLS = frozenset({"read_file", "read_file_metadata", "namei"})
+REMOTE_TOOLS = frozenset({"read_file", "read_file_metadata", "namei", "download_file"})
 
 Target = tuple[str, Path]  # (remote path, local copy)
 
@@ -114,6 +117,7 @@ class AuditPhase(AgentPhase):
 
         def after_batch(batch: Sequence[Target], is_final: bool, failed: int) -> None:
             files_audited.extend(remote for remote, _ in batch)
+            self.collect_downloads()
             self._flush(files_audited, len(targets), failed, final=is_final)
 
         failed = await run_batched(

@@ -8,12 +8,11 @@ from typing import Any
 
 from loguru import logger
 
+from ...mirror import MIRROR_DIR, STAGING_DIR, local_mirror_path
 from ...reporting import load_phase_result, render_download
 from ...ssh import AsyncSSH
 from ..context import CollectionState
 from ..phase import Phase
-
-STAGING_DIR = "/tmp/zudo"
 
 
 async def batch_download(ssh: AsyncSSH, targets: Sequence[str], state: CollectionState) -> dict[str, Path]:
@@ -22,7 +21,8 @@ async def batch_download(ssh: AsyncSSH, targets: Sequence[str], state: Collectio
     Sudo scripts are usually root-owned, so they are first copied (as root) into
     ``/tmp/zudo``, mirroring their absolute paths: ``/opt/a/b/c.sh`` becomes
     ``/tmp/zudo/opt/a/b/c.sh``. A single download of the staging dir then
-    backfills the same layout under the local output directory.
+    backfills the same layout under the local output directory. The staging dir
+    is removed again whether or not the download succeeds.
 
     Returns the mapping of remote path -> local path for every target that
     actually landed locally; each is registered in the collection state.
@@ -35,14 +35,15 @@ async def batch_download(ssh: AsyncSSH, targets: Sequence[str], state: Collectio
         commands.append(f"mkdir -m 755 -p '{Path(dest).parent.as_posix()}' && cp -a -- '{path}' '{dest}'")
     commands.append(f"chown {ssh.username}:$(id {ssh.username} -gn) -R '{STAGING_DIR}'")
 
-    await ssh.execute_root_command(commands)
-    await ssh.download_files((STAGING_DIR,), state.output_dir)
-    await ssh.execute_root_command((f"rm -rf -- '{STAGING_DIR}'",))
+    try:
+        await ssh.execute_root_command(commands)
+        await ssh.download_files((STAGING_DIR,), state.output_dir)
+    finally:
+        await ssh.remove_staging_dir(STAGING_DIR)
 
-    local_base = state.output_dir / Path(STAGING_DIR).name
     downloaded: dict[str, Path] = {}
     for path in targets:
-        local_path = local_base / path.lstrip("/")
+        local_path = local_mirror_path(state.output_dir, path)
         if local_path.is_file():
             downloaded[path] = local_path
             state.add_file(path, local_path)
@@ -63,7 +64,7 @@ def recover_downloaded(output_dir: Path) -> dict[str, Path]:
         if mapping:
             return mapping
 
-    staging = output_dir / Path(STAGING_DIR).name
+    staging = output_dir / MIRROR_DIR
     if not staging.is_dir():
         return {}
     mapping = {f"/{local.relative_to(staging).as_posix()}": local for local in staging.rglob("*") if local.is_file()}

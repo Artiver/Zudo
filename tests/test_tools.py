@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -56,3 +57,124 @@ def test_execute_reports_errors_to_the_model_as_json(tools: AgentTools) -> None:
     assert "no SSH connection" in json.loads(remote)["error"]
     # A name outside the schema never reaches arbitrary methods.
     assert json.loads(asyncio.run(tools.execute("execute", {})))["ok"] is False
+
+
+METADATA = (
+    "File: /opt/script/profile.sh\nType: file\nOwner: root:root\nSize: 9 bytes\n"
+    "Mode: -rw-r-----\nAttrs: -------------e-----"
+)
+
+
+class FakeSSH:
+    """Stands in for the SSH session: answers the metadata probe and writes a fixed file per download."""
+
+    def __init__(
+        self, metadata: str = METADATA, *, error: Exception | None = None, has_root: bool = True, delay: float = 0
+    ):
+        self.metadata = metadata
+        self.error = error
+        self.has_root = has_root
+        self.delay = delay
+        self.downloads: list[str] = []
+        self.user_commands: list[str] = []
+
+    async def execute_root_command(self, commands: Sequence[str]) -> list[tuple[str, str]]:
+        return [(self.metadata, "")] if self.has_root else []
+
+    async def execute_user_command(self, commands: Sequence[str]) -> list[tuple[str, str]]:
+        self.user_commands.extend(commands)
+        return [(self.metadata, "")]
+
+    async def download_file(self, remote_path: str, local_path: Path) -> None:
+        self.downloads.append(remote_path)
+        await asyncio.sleep(self.delay)
+        if self.error is not None:
+            raise self.error
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(b"export PATH=/usr/bin\n")
+
+
+def test_download_file_mirrors_the_remote_path_and_is_cached_afterwards(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    ssh = FakeSSH()
+    tools = AgentTools(ssh=ssh, output_dir=out, semaphore=asyncio.Semaphore(1))
+    local = out / "zudo" / "opt" / "script" / "profile.sh"
+
+    first = json.loads(asyncio.run(tools.execute("download_file", {"path": "/opt/script/profile.sh"})))
+    assert first == {
+        "ok": True,
+        "remote_path": "/opt/script/profile.sh",
+        "relative_path": "zudo/opt/script/profile.sh",
+        "local_path": str(local),
+        "size": 21,
+        "cached": False,
+        "metadata": METADATA,
+        "content": "     1\texport PATH=/usr/bin",
+    }
+    assert tools.downloaded == {"/opt/script/profile.sh": local}
+
+    # A second request — from any agent — is served from the local copy, metadata included.
+    second = json.loads(asyncio.run(tools.execute("download_file", {"path": "/opt/script/profile.sh"})))
+    assert second["cached"] is True and second["metadata"] == METADATA
+    assert ssh.downloads == ["/opt/script/profile.sh"]
+
+
+def test_download_file_probes_as_the_login_user_without_root_credentials(tmp_path: Path) -> None:
+    ssh = FakeSSH(has_root=False)
+    tools = AgentTools(ssh=ssh, output_dir=tmp_path / "out", semaphore=asyncio.Semaphore(1))
+    assert json.loads(asyncio.run(tools.download_file("/opt/script/profile.sh")))["ok"] is True
+    assert len(ssh.user_commands) == 1 and ssh.user_commands[0].startswith("f=")
+
+
+def test_download_file_serves_local_copies_without_ssh_but_cannot_fetch(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    (out / "zudo" / "opt").mkdir(parents=True)
+    (out / "zudo" / "opt" / "a.sh").write_bytes(b"one\n")
+    tools = AgentTools(ssh=None, output_dir=out, semaphore=asyncio.Semaphore(1))
+    assert json.loads(asyncio.run(tools.download_file("/opt/a.sh")))["cached"] is True
+    missing = json.loads(asyncio.run(tools.execute("download_file", {"path": "/opt/missing.sh"})))
+    assert missing["ok"] is False and "no SSH connection" in missing["error"]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "message"),
+    [
+        ("", "does not exist on the remote host"),
+        (METADATA.replace("Type: file", "Type: directory"), "is a directory, not a file"),
+        (METADATA.replace("Size: 9 bytes", "Size: 99999999999 bytes"), "above the"),
+    ],
+)
+def test_download_file_refuses_without_downloading(tmp_path: Path, metadata: str, message: str) -> None:
+    ssh = FakeSSH(metadata=metadata)
+    tools = AgentTools(ssh=ssh, output_dir=tmp_path / "out", semaphore=asyncio.Semaphore(1))
+    result = json.loads(asyncio.run(tools.execute("download_file", {"path": "/opt/x"})))
+    assert result["ok"] is False and message in result["error"]
+    assert ssh.downloads == []
+
+
+def test_download_file_rejects_paths_that_cannot_be_mirrored(tmp_path: Path) -> None:
+    tools = AgentTools(ssh=FakeSSH(), output_dir=tmp_path / "out", semaphore=asyncio.Semaphore(1))
+    for path in ("relative/a.sh", "/opt/a\nb.sh", "/opt/a:sh"):
+        result = json.loads(asyncio.run(tools.execute("download_file", {"path": path})))
+        assert result["ok"] is False and "path" in result["error"]
+
+
+def test_download_file_downloads_once_for_concurrent_requests(tmp_path: Path) -> None:
+    ssh = FakeSSH(delay=0.01)
+    tools = AgentTools(ssh=ssh, output_dir=tmp_path / "out", semaphore=asyncio.Semaphore(3))
+
+    async def request_three_times() -> list[bool]:
+        replies = await asyncio.gather(*(tools.download_file("/opt/a.sh") for _ in range(3)))
+        return [json.loads(reply)["cached"] for reply in replies]
+
+    assert sorted(asyncio.run(request_three_times())) == [False, True, True]
+    assert ssh.downloads == ["/opt/a.sh"]
+
+
+def test_download_file_remembers_a_failed_download(tmp_path: Path) -> None:
+    ssh = FakeSSH(error=RuntimeError("boom"))
+    tools = AgentTools(ssh=ssh, output_dir=tmp_path / "out", semaphore=asyncio.Semaphore(1))
+    for _ in range(2):
+        result = json.loads(asyncio.run(tools.execute("download_file", {"path": "/opt/a.sh"})))
+        assert result == {"ok": False, "error": "boom"}
+    assert ssh.downloads == ["/opt/a.sh"]  # the host is asked only once

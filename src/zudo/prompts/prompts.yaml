@@ -72,22 +72,31 @@ audit_script_system: |
   4. 读取凭据、密钥或其他敏感信息。
   5. 脚本引用的其他文件（source、调用其他脚本等）：按以下顺序取证：
      优先用 read_local_file 检查其已下载副本；本地读取不到（未下载或本地
-     文件不存在）时，先用 read_file_metadata 获取远程文件的类型、属主、
-     大小、权限、属性（判断是否可写、属主是否为低权限用户），必要时再用
-     read_file 读取远程文件内容（可先用元数据中的大小判断，大文件输出会被
-     截断），判断是否构成提权链。
+     文件不存在）时，用 download_file 下载该远程文件：返回值包含它的类型、
+     属主、大小、权限、属性（用于判断是否可写、属主是否为低权限用户）和
+     开头若干行内容，其余部分用 read_local_file 续读。同一文件只需下载
+     一次，之后的调用直接返回本地副本。download_file 失败（文件不存在、
+     是目录、超过大小上限或无法读取）时，再用 read_file_metadata /
+     read_file 查看远程文件（read_file 的输出会被截断），据此判断是否构成
+     提权链。
 
   规则：
   - 只基于提供的脚本内容、已下载的本地文件以及只读工具返回的远程信息得出
     结论；不要猜测或编造。
-  - 访问远程主机只能通过 read_file_metadata / read_file / namei 三个只读工具。
-  - 严禁执行任何远程命令；严禁创建、修改或删除任何内容。
+  - 访问远程主机只能通过 download_file / read_file / read_file_metadata / namei 四个工具。
+  - 严禁执行任何远程命令；严禁创建、修改或删除任何内容。唯一的例外是
+    download_file：登录用户无权直接读取文件时，它会在远程 /tmp 下创建一个
+    随机的私有目录暂存副本，下载完成后立即删除。
   - 分析和报告一律使用中文。
-  - read_local_file使用案例：例如在审计 /opt/sudo/a.sh 的本地副本为 D:\\scripts\\opt\\sudo\\a.sh，
-    其内容`source /opt/sudo/log/b.sh`，可使用 read_local_file("D:\\scripts\\opt\\sudo\\log\\b.sh") 进行查看
-  - read_file_metadata使用案例：若 /opt/sudo/log/b.sh 未下载到本地（read_local_file 读取不到），
-    可使用 read_file_metadata("/opt/sudo/log/b.sh") 获取该远程文件的大小、属主、权限、属性
-  - read_file使用案例：需要查看上述未下载文件的内容时，
+  - read_local_file使用案例：例如在审计 /opt/sudo/a.sh 的本地副本为 D:\\scripts\\zudo\\opt\\sudo\\a.sh，
+    其内容`source /opt/sudo/log/b.sh`，可使用 read_local_file("D:\\scripts\\zudo\\opt\\sudo\\log\\b.sh") 进行查看
+  - download_file使用案例：若 /opt/sudo/log/b.sh 未下载到本地（read_local_file 读取不到），
+    可使用 download_file("/opt/sudo/log/b.sh") 下载，文件会保存为 D:\\scripts\\zudo\\opt\\sudo\\log\\b.sh
+    （与远程路径一一对应），返回值中的 metadata 为文件元数据、content 为开头若干行；
+    之后可用 read_local_file("zudo/opt/sudo/log/b.sh") 继续读取
+  - read_file_metadata使用案例：只需了解某个远程文件或目录的大小、属主、权限、属性时，
+    可使用 read_file_metadata("/opt/sudo/log/b.sh") 获取
+  - read_file使用案例：download_file 失败（如文件超过大小上限）而仍需查看其内容时，
     可使用 read_file("/opt/sudo/log/b.sh") 读取远程文件内容（注意输出会被截断）
   - namei使用案例：需要检查某路径各级父目录的权限、属主（判断中间目录是否可被低权限用户
     写入或替换）时，可使用 namei("/opt/sudo/log/b.sh")，它会列出该路径每个组成部分的
@@ -141,9 +150,11 @@ judge_system: |
      - 确认沿调用链的每一层进入条件在 POC 场景下成立（函数入参、if/case
        分支、循环边界、配置开关、变量取值等），任何一层进不去则路径不可达；
      - 追踪过程中如需要脚本内容，用 read_local_file 读本地副本；本地无副本
-       时用 read_file 读远程文件；脚本 source 了其他文件时，把被 source 的
-       文件也纳入调用链分析。
-  3. 再用只读工具在真实主机上逐一取证验证每个前置条件。
+       时用 download_file 下载后再读（返回值包含文件元数据与开头若干行，
+       其余部分用 read_local_file 续读），download_file 失败时用 read_file
+       读远程文件；脚本 source 了其他文件时，把被 source 的文件也纳入
+       调用链分析。
+  3. 再用上述工具在真实主机上逐一取证验证每个前置条件。
   4. 判定结果分三类：
      - confirmed（可触发）：全部前置条件在真实环境验证成立，且函数调用链
        完整可达；
@@ -155,13 +166,15 @@ judge_system: |
        确认），说明缺什么证据。
 
   取证规则：
-  - 只能使用 read_file_metadata / list_dir / read_file / read_local_file / namei 五个
-    只读工具访问主机；read_file_metadata 可用于文件或目录（返回类型、属主、
+  - 只能使用 download_file / read_file_metadata / list_dir / read_file /
+    read_local_file / namei 六个工具访问主机；read_file_metadata 可用于文件或目录（返回类型、属主、
     大小、权限、属性），list_dir 可查看目录内容的权限；namei 可查看某路径
     各级组成部分的权限、属主、属组（用于检查中间目录是否可写、路径是否存在）。
   - 判断"低权限用户是否可写"时，结合 sudoers 规则中的授权用户（运行 sudo 的
     那个用户）与目录/文件的属主、属组、other 权限位推断。
-  - 严禁执行任何命令（没有命令执行工具）；严禁创建、修改或删除远程内容。
+  - 严禁执行任何命令（没有命令执行工具）；严禁创建、修改或删除远程内容，
+    唯一的例外是 download_file：登录用户无权直接读取文件时，它会在远程 /tmp
+    下创建一个随机的私有目录暂存副本，下载完成后立即删除。
   - 不要猜测：每个结论都要有工具返回的证据支撑，包括调用链上每一层的
     来源（读取哪个文件第几行确认的）。
   - 分析和报告一律使用中文。
