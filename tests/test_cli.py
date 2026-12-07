@@ -1,15 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import signal
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx2
 import pytest
 from loguru import logger
 from openai import AuthenticationError
 
-from zudo.cli import create_check_parser, create_parser, log_summary, main, run_check, validate_args
+from zudo.cli import (
+    EXIT_INTERRUPTED,
+    check_main,
+    create_check_parser,
+    create_parser,
+    log_summary,
+    main,
+    run_async,
+    run_check,
+    validate_args,
+)
 from zudo.llm.health import ECHO_PROMPT
 from zudo.pipeline.context import CollectionState
 from zudo.pipeline.phase import AUDIT_ONLY_PHASE
@@ -267,3 +280,64 @@ def test_run_check_fails_without_an_api_key(monkeypatch: pytest.MonkeyPatch, log
     assert asyncio.run(run_check(create_check_parser().parse_args([]))) == 1
 
     assert "ERROR API check failed: OPENAI_API_KEY is not set" in "\n".join(logs)
+
+
+def test_run_async_ends_an_interrupted_run_cleanly(logs: list[str]) -> None:
+    """Ctrl+C while the run waits: asyncio.run() cancels the task, whose cleanup still runs, and the outcome is
+    one warning line and EXIT_INTERRUPTED instead of the chained CancelledError traceback."""
+    cleaned_up = False
+
+    async def interrupted() -> int:
+        nonlocal cleaned_up
+        handler = signal.getsignal(signal.SIGINT)
+        assert "Runner._on_sigint" in repr(handler), "asyncio.run() must have installed its Ctrl+C handler"
+        # Deliver Ctrl+C through that handler while the request is pending, as the console does.
+        asyncio.get_running_loop().call_later(0.1, handler, signal.SIGINT, None)
+        try:
+            await asyncio.sleep(30)
+        finally:
+            cleaned_up = True
+        return 0
+
+    assert run_async(interrupted(), "API check") == EXIT_INTERRUPTED
+
+    assert cleaned_up
+    assert "WARNING API check interrupted (Ctrl+C)" in "\n".join(logs)
+
+
+def test_run_async_returns_the_exit_code_of_the_run() -> None:
+    async def finished() -> int:
+        return 7
+
+    assert run_async(finished(), "API check") == 7
+
+
+def test_run_async_does_not_hide_other_errors() -> None:
+    async def broken() -> int:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_async(broken(), "API check")
+
+
+@pytest.mark.parametrize(
+    "entry, argv",
+    [(main, ["zudo", "-d", "out", "-s", str(AUDIT_ONLY_PHASE)]), (check_main, ["check"])],
+)
+def test_entry_points_exit_with_the_interrupted_code(
+    monkeypatch: pytest.MonkeyPatch, entry: Callable[[], None], argv: list[str]
+) -> None:
+    """Both commands end a Ctrl+C with EXIT_INTERRUPTED; the logger is left alone so the other tests keep theirs."""
+
+    def interrupted_run(coro: Coroutine[Any, Any, int]) -> int:
+        coro.close()  # never awaited, like the run asyncio.run() cancelled
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(asyncio, "run", interrupted_run)
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr("zudo.cli.configure_logger", lambda verbose: None)
+
+    with pytest.raises(SystemExit) as excinfo:
+        entry()
+
+    assert excinfo.value.code == EXIT_INTERRUPTED

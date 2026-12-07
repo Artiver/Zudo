@@ -17,8 +17,13 @@ from .reporting.summary import VERDICT_LABELS, ordered_counts, severity_of, verd
 from .ssh import AsyncSSH
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
     from openai.types.completion_usage import CompletionUsage
 
+# Exit code of a run ended by Ctrl+C: 128 + SIGINT, the Unix convention (an uncaught KeyboardInterrupt makes
+# Windows exit with 0xC000013A instead).
+EXIT_INTERRUPTED = 130
 # Seconds the API check waits for the reply; the SDK default is 600.
 CHECK_TIMEOUT = 60.0
 # Longest reply the default echo probe logs; the rest of a longer one is cut off. A custom -p prompt shows it all.
@@ -164,13 +169,27 @@ async def run(args: argparse.Namespace) -> int:
             ssh.close()
 
 
+def run_async(coro: Coroutine[Any, Any, int], interrupted: str) -> int:
+    """Run ``coro`` to completion and return its exit code; a run ended by Ctrl+C returns ``EXIT_INTERRUPTED``.
+
+    On Ctrl+C, ``asyncio.run()`` cancels its main task, so every ``finally`` and ``async with`` on the way out
+    still runs, and then raises ``KeyboardInterrupt`` with that cancellation chained to it as context. Printed,
+    the chain shows dozens of library frames for what is a deliberate abort, so it is replaced by one log line.
+    """
+    try:
+        return asyncio.run(coro)
+    except KeyboardInterrupt:
+        logger.warning(f"{interrupted} interrupted (Ctrl+C)")
+        return EXIT_INTERRUPTED
+
+
 def main() -> None:
     """Entry point for the zudo command."""
     parser = create_parser()
     args = parser.parse_args()
     validate_args(parser, args)
     configure_logger(args.verbose)
-    sys.exit(asyncio.run(run(args)))
+    sys.exit(run_async(run(args), "Collection"))
 
 
 def _positive_seconds(text: str) -> float:
@@ -191,7 +210,7 @@ def create_check_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="check",
         description="Check that the OpenAI-compatible endpoint and model configured for zudo answer a "
-        "chat-completions request (exit code 0 = OK, 1 = failed)",
+        f"chat-completions request (exit code 0 = OK, 1 = failed, {EXIT_INTERRUPTED} = interrupted with Ctrl+C)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -266,7 +285,7 @@ def check_main() -> None:
     """Entry point for the check command."""
     args = create_check_parser().parse_args()
     configure_logger(args.verbose)
-    sys.exit(asyncio.run(run_check(args)))
+    sys.exit(run_async(run_check(args), "API check"))
 
 
 if __name__ == "__main__":
