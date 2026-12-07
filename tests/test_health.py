@@ -50,6 +50,18 @@ def test_probe_model_sends_one_tool_less_request_and_times_the_round_trip() -> N
     assert reply.seconds >= 0
 
 
+def test_probe_model_sends_a_custom_prompt() -> None:
+    client = _client(_response("Roses are red"))
+
+    reply = asyncio.run(probe_model(client, "my-model", "Write a one-line poem"))  # type: ignore[arg-type]
+
+    assert client.chat.completions.request == {
+        "model": "my-model",
+        "messages": [{"role": "user", "content": "Write a one-line poem"}],
+    }
+    assert reply.content == "Roses are red"
+
+
 @pytest.mark.parametrize(
     ("response", "message"),
     [

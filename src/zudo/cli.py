@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from .config import AgentConfig
-from .llm import ECHO_WORD, create_client, describe_failure, probe_model
+from .llm import ECHO_PROMPT, ECHO_WORD, create_client, describe_failure, probe_model
 from .llm.usage import TokenUsage
 from .pipeline import AUDIT_ONLY_PHASE, LLM_PHASES, PHASE_COUNT, CollectionState, SudoCollectionPipeline
 from .reporting.summary import VERDICT_LABELS, ordered_counts, severity_of, verdict_counts
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 # Seconds the API check waits for the reply; the SDK default is 600.
 CHECK_TIMEOUT = 60.0
-# Longest reply the API check logs; the rest of a longer one is cut off.
+# Longest reply the default echo probe logs; the rest of a longer one is cut off. A custom -p prompt shows it all.
 MAX_REPLY_CHARS = 200
 
 
@@ -180,6 +180,12 @@ def _positive_seconds(text: str) -> float:
     return value
 
 
+def _non_empty(text: str) -> str:
+    if not text.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return text
+
+
 def create_check_parser() -> argparse.ArgumentParser:
     """Create the argument parser for the check command."""
     parser = argparse.ArgumentParser(
@@ -191,6 +197,9 @@ def create_check_parser() -> argparse.ArgumentParser:
 Examples:
   # Reads OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL from .env
   uv run check
+
+  # Send a custom prompt instead and show the whole reply
+  uv run check -p "Which model are you?"
         """,
     )
     parser.add_argument(
@@ -198,6 +207,13 @@ Examples:
         type=_positive_seconds,
         default=CHECK_TIMEOUT,
         help=f"Seconds to wait for the reply (default: {CHECK_TIMEOUT:g})",
+    )
+    parser.add_argument(
+        "-p",
+        "--prompt",
+        type=_non_empty,
+        help=f"Prompt to send instead of the default one, which asks the model to reply with {ECHO_WORD!r}. "
+        f"The whole reply is shown and it is not checked for {ECHO_WORD!r}",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable DEBUG logging")
     return parser
@@ -228,14 +244,17 @@ async def run_check(args: argparse.Namespace) -> int:
     try:
         # No retries, so the first failure is the answer; the client is closed afterwards.
         async with create_client(config, timeout=args.timeout, max_retries=0) as client:
-            reply = await probe_model(client, config.model)
+            reply = await probe_model(client, config.model, args.prompt or ECHO_PROMPT)
     except Exception as exc:  # noqa: BLE001 - CLI boundary
         logger.error(f"API check failed: {describe_failure(exc)}")
         return 1
-    shown = reply.content[:MAX_REPLY_CHARS] + ("..." if len(reply.content) > MAX_REPLY_CHARS else "")
+    # The cutoff and the echo-word check belong to the default prompt; a custom prompt gets whatever was asked for.
+    custom = args.prompt is not None
+    shown = reply.content if custom else reply.content[:MAX_REPLY_CHARS]
+    shown += "..." if not custom and len(reply.content) > MAX_REPLY_CHARS else ""
     logger.info(f"Reply ({reply.seconds:.2f} s): {shown!r}")
     log_probe_usage(reply.usage)
-    if ECHO_WORD.lower() not in reply.content.lower():
+    if not custom and ECHO_WORD.lower() not in reply.content.lower():
         logger.warning(
             f"The reply does not contain {ECHO_WORD!r}: the endpoint answers, but the model ignored the instruction"
         )

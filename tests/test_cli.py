@@ -10,6 +10,7 @@ from loguru import logger
 from openai import AuthenticationError
 
 from zudo.cli import create_check_parser, create_parser, log_summary, main, run_check, validate_args
+from zudo.llm.health import ECHO_PROMPT
 from zudo.pipeline.context import CollectionState
 from zudo.pipeline.phase import AUDIT_ONLY_PHASE
 
@@ -122,9 +123,11 @@ class _CheckClient:
     def __init__(self, outcome: object) -> None:
         self.outcome = outcome
         self.closed = False
+        self.request: dict | None = None  # the keyword arguments of the last chat-completions request
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
-    async def _create(self, **_: object) -> object:
+    async def _create(self, **request: object) -> object:
+        self.request = request
         if isinstance(self.outcome, Exception):
             raise self.outcome
         return self.outcome
@@ -162,7 +165,19 @@ def _patch_check(monkeypatch: pytest.MonkeyPatch, outcome: object) -> tuple[_Che
 
 def test_check_parser_defaults() -> None:
     args = create_check_parser().parse_args([])
-    assert args.timeout == 60 and args.verbose is False
+    assert args.timeout == 60 and args.verbose is False and args.prompt is None
+
+
+@pytest.mark.parametrize("flag", ["-p", "--prompt"])
+def test_check_parser_accepts_a_custom_prompt(flag: str) -> None:
+    assert create_check_parser().parse_args([flag, " Which model are you? "]).prompt == " Which model are you? "
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_check_rejects_an_empty_prompt(value: str) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        create_check_parser().parse_args(["-p", value])
+    assert excinfo.value.code == 2
 
 
 @pytest.mark.parametrize("value", ["0", "-5", "soon"])
@@ -179,11 +194,28 @@ def test_run_check_reports_the_reply_and_passes(monkeypatch: pytest.MonkeyPatch,
     assert asyncio.run(run_check(args)) == 0
 
     assert options == [{"timeout": 5.0, "max_retries": 0}]
+    assert client.request == {"model": "my-model", "messages": [{"role": "user", "content": ECHO_PROMPT}]}
     assert client.closed
     text = "\n".join(logs)
     assert "INFO Checking model my-model at https://example.invalid/v1" in text
     assert "INFO Reply (" in text and "'OK'" in text
     assert "INFO Tokens: prompt=8, completion=1, total=9, cached=3" in text
+    assert "INFO API check passed" in text
+
+
+def test_run_check_sends_a_custom_prompt_and_shows_the_whole_reply(
+    monkeypatch: pytest.MonkeyPatch, logs: list[str]
+) -> None:
+    reply = "Sure thing! " + "x" * 300
+    client, _ = _patch_check(monkeypatch, _reply(reply))
+
+    assert asyncio.run(run_check(create_check_parser().parse_args(["-p", "Which model are you?"]))) == 0
+
+    assert client.request == {"model": "my-model", "messages": [{"role": "user", "content": "Which model are you?"}]}
+    assert client.closed
+    text = "\n".join(logs)
+    assert "INFO Reply (" in text and repr(reply) in text  # the 200-character cutoff is for the default prompt
+    assert "does not contain" not in text  # a custom prompt does not ask for the echo word
     assert "INFO API check passed" in text
 
 

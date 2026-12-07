@@ -42,15 +42,15 @@ class ModelReply:
     usage: CompletionUsage | None
 
 
-async def probe_model(client: AsyncOpenAI, model: str) -> ModelReply:
-    """Send one tool-less chat-completions request to ``model`` and time the round trip.
+async def probe_model(client: AsyncOpenAI, model: str, prompt: str = ECHO_PROMPT) -> ModelReply:
+    """Send one tool-less chat-completions request with ``prompt`` to ``model`` and time the round trip.
 
     The request carries no ``tools`` and no token limit, like the requests of the tool-less
     phase 2 agents, so the probe exercises what the pipeline sends. A response without
     choices or without message content (the pipeline could not work with it) raises ``ValueError``.
     """
     start = time.perf_counter()
-    response = await client.chat.completions.create(model=model, messages=[{"role": "user", "content": ECHO_PROMPT}])
+    response = await client.chat.completions.create(model=model, messages=[{"role": "user", "content": prompt}])
     if not response.choices:
         raise ValueError("the response carries no choices")
     content = response.choices[0].message.content or ""
