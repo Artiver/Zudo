@@ -130,6 +130,48 @@ def test_log_summary_without_findings_still_logs_errors(logs: list[str]) -> None
     assert "Errors (1)" in text and "boom" in text
 
 
+class _ResponseStream:
+    """An async context manager yielding one chunk that carries a whole fake response."""
+
+    def __init__(self, response: object):
+        self.response = response
+        self.done = False
+
+    async def __aenter__(self) -> _ResponseStream:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    def __aiter__(self) -> _ResponseStream:
+        return self
+
+    async def __anext__(self) -> SimpleNamespace:
+        if self.done:
+            raise StopAsyncIteration
+        self.done = True
+        return SimpleNamespace(
+            id="chatcmpl-test",
+            created=0,
+            model="my-model",
+            service_tier=None,
+            system_fingerprint=None,
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(
+                        role="assistant",
+                        content=self.response.choices[0].message.content,
+                        refusal=None,
+                        tool_calls=None,
+                    ),
+                    finish_reason="stop",
+                )
+            ],
+            usage=self.response.usage,
+        )
+
+
 class _CheckClient:
     """Stands in for the AsyncOpenAI client the API check builds: an async context manager with one fixed answer."""
 
@@ -143,7 +185,7 @@ class _CheckClient:
         self.request = request
         if isinstance(self.outcome, Exception):
             raise self.outcome
-        return self.outcome
+        return _ResponseStream(self.outcome)
 
     async def __aenter__(self) -> _CheckClient:
         return self
@@ -207,7 +249,12 @@ def test_run_check_reports_the_reply_and_passes(monkeypatch: pytest.MonkeyPatch,
     assert asyncio.run(run_check(args)) == 0
 
     assert options == [{"timeout": 5.0, "max_retries": 0}]
-    assert client.request == {"model": "my-model", "messages": [{"role": "user", "content": ECHO_PROMPT}]}
+    assert client.request == {
+        "model": "my-model",
+        "messages": [{"role": "user", "content": ECHO_PROMPT}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
     assert client.closed
     text = "\n".join(logs)
     assert "INFO Checking model my-model at https://example.invalid/v1" in text
@@ -224,7 +271,12 @@ def test_run_check_sends_a_custom_prompt_and_shows_the_whole_reply(
 
     assert asyncio.run(run_check(create_check_parser().parse_args(["-p", "Which model are you?"]))) == 0
 
-    assert client.request == {"model": "my-model", "messages": [{"role": "user", "content": "Which model are you?"}]}
+    assert client.request == {
+        "model": "my-model",
+        "messages": [{"role": "user", "content": "Which model are you?"}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
     assert client.closed
     text = "\n".join(logs)
     assert "INFO Reply (" in text and repr(reply) in text  # the 200-character cutoff is for the default prompt

@@ -25,6 +25,57 @@ def _response(content: str, usage: object | None = None, tool_calls: list | None
     return SimpleNamespace(choices=[SimpleNamespace(message=_Message(content, tool_calls))], usage=usage)
 
 
+class _ResponseStream:
+    """An async context manager yielding one chunk that carries a whole fake response."""
+
+    def __init__(self, response: SimpleNamespace):
+        self.response = response
+        self.done = False
+
+    async def __aenter__(self) -> _ResponseStream:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    def __aiter__(self) -> _ResponseStream:
+        return self
+
+    async def __anext__(self) -> SimpleNamespace:
+        if self.done:
+            raise StopAsyncIteration
+        self.done = True
+        message = self.response.choices[0].message
+        return SimpleNamespace(
+            id="chatcmpl-test",
+            created=0,
+            model="gpt-4o",
+            service_tier=None,
+            system_fingerprint=None,
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(
+                        role="assistant",
+                        content=message.content,
+                        refusal=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=index,
+                                id=call.id,
+                                type="function",
+                                function=SimpleNamespace(name=call.function.name, arguments=call.function.arguments),
+                            )
+                            for index, call in enumerate(message.tool_calls or [])
+                        ],
+                    ),
+                    finish_reason="tool_calls" if message.tool_calls else "stop",
+                )
+            ],
+            usage=self.response.usage,
+        )
+
+
 class _FakeCompletions:
     """Answers from a fixed list of responses, repeating the last one; records every request."""
 
@@ -34,7 +85,8 @@ class _FakeCompletions:
 
     async def create(self, **request):
         self.requests.append(request)
-        return self.responses[min(len(self.requests), len(self.responses)) - 1]
+        response = self.responses[min(len(self.requests), len(self.responses)) - 1]
+        return _ResponseStream(response)
 
 
 class _FakeTools:
@@ -62,8 +114,10 @@ def test_agent_runner_sends_no_tool_parameters_when_no_tools_are_allowed() -> No
     result = asyncio.run(runner.run(agent_name="a", system_prompt="s", user_prompt="u", allowed_tools=[]))
     assert result == "[]"
     request = completions.requests[0]
-    assert set(request) == {"model", "messages"}  # no "tools" / "tool_choice"
+    assert set(request) == {"model", "messages", "stream", "stream_options"}  # no "tools" / "tool_choice"
     assert request["model"] == "gpt-4o"
+    assert request["stream"] is True
+    assert request["stream_options"] == {"include_usage": True}
     assert request["messages"][:2] == [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
 
 

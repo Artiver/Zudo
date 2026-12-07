@@ -16,6 +16,8 @@ from openai import (
     RateLimitError,
 )
 
+from .streaming import create_completion
+
 if TYPE_CHECKING:
     from openai.types.completion_usage import CompletionUsage
 
@@ -43,14 +45,14 @@ class ModelReply:
 
 
 async def probe_model(client: AsyncOpenAI, model: str, prompt: str = ECHO_PROMPT) -> ModelReply:
-    """Send one tool-less chat-completions request with ``prompt`` to ``model`` and time the round trip.
+    """Send one streaming, tool-less chat-completions request with ``prompt`` to ``model`` and time the round trip.
 
     The request carries no ``tools`` and no token limit, like the requests of the tool-less
-    phase 2 agents, so the probe exercises what the pipeline sends. A response without
-    choices or without message content (the pipeline could not work with it) raises ``ValueError``.
+    phase 2 agents, so the probe exercises the streaming transport the pipeline uses. A stream
+    without choices or without message content (the pipeline could not work with it) raises ``ValueError``.
     """
     start = time.perf_counter()
-    response = await client.chat.completions.create(model=model, messages=[{"role": "user", "content": prompt}])
+    response = await create_completion(client, model=model, messages=[{"role": "user", "content": prompt}])
     if not response.choices:
         raise ValueError("the response carries no choices")
     content = response.choices[0].message.content or ""

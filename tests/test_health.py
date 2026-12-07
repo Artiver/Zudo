@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import httpx2
 import pytest
 from openai import APITimeoutError, AuthenticationError, RateLimitError
+from openai.types.completion_usage import CompletionUsage
 
 from zudo.llm.health import ECHO_PROMPT, describe_failure, probe_model
 
@@ -19,13 +20,53 @@ def _response(content: str | None, usage: object | None = None, *, choices: bool
     )
 
 
+class _ResponseStream:
+    """An async context manager yielding one chunk that carries a whole fake response."""
+
+    def __init__(self, response: SimpleNamespace):
+        self.response = response
+        self.done = False
+
+    async def __aenter__(self) -> _ResponseStream:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    def __aiter__(self) -> _ResponseStream:
+        return self
+
+    async def __anext__(self) -> SimpleNamespace:
+        if self.done:
+            raise StopAsyncIteration
+        self.done = True
+        content = self.response.choices[0].message.content if self.response.choices else None
+        return SimpleNamespace(
+            id="chatcmpl-test",
+            created=0,
+            model="my-model",
+            service_tier=None,
+            system_fingerprint=None,
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(role="assistant", content=content, refusal=None, tool_calls=None),
+                    finish_reason="stop",
+                )
+            ]
+            if self.response.choices
+            else [],
+            usage=self.response.usage,
+        )
+
+
 def _client(response: object) -> SimpleNamespace:
     """A fake AsyncOpenAI client: answers every chat-completions request with ``response`` and records the request."""
     completions = SimpleNamespace(request=None)
 
     async def create(**request: object) -> object:
         completions.request = request
-        return response
+        return _ResponseStream(response)
 
     completions.create = create
     return SimpleNamespace(chat=SimpleNamespace(completions=completions))
@@ -36,7 +77,7 @@ def _status_error(kind: type, status: int) -> Exception:
 
 
 def test_probe_model_sends_one_tool_less_request_and_times_the_round_trip() -> None:
-    usage = SimpleNamespace(prompt_tokens=8, completion_tokens=1, total_tokens=9)
+    usage = CompletionUsage(prompt_tokens=8, completion_tokens=1, total_tokens=9)
     client = _client(_response("OK", usage))
 
     reply = asyncio.run(probe_model(client, "my-model"))  # type: ignore[arg-type]
@@ -44,6 +85,8 @@ def test_probe_model_sends_one_tool_less_request_and_times_the_round_trip() -> N
     assert client.chat.completions.request == {
         "model": "my-model",
         "messages": [{"role": "user", "content": ECHO_PROMPT}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
     }
     assert reply.content == "OK"
     assert reply.usage is usage
@@ -58,6 +101,8 @@ def test_probe_model_sends_a_custom_prompt() -> None:
     assert client.chat.completions.request == {
         "model": "my-model",
         "messages": [{"role": "user", "content": "Write a one-line poem"}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
     }
     assert reply.content == "Roses are red"
 

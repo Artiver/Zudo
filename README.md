@@ -45,6 +45,8 @@
 | Agent 中途失败 | 失败前已完成请求的用量照常计入 |
 | 续跑（`-s N`） | 被跳过的阶段从输出目录里已有的 `agent{n}.json` 读回用量，并在 `manifest.json` 中标记 `restored: true`；旧版本的产物没有 `usage`，该阶段不出现在汇总里 |
 
+所有对话请求均以流式（SSE）发送，并携带 `stream_options: {"include_usage": true}`，让接口在最后一个 chunk 中返回用量。文本和工具调用参数会先聚合为完整响应，再由 Agent 继续，因此不会执行参数只到达了一部分的工具调用。如果网关不支持 `include_usage`，响应可能没有 `usage`，会计入 `api_calls_without_usage`。
+
 阶段 1、3 不调用大模型，其产物中没有 `usage`。
 
 ## 安装
@@ -109,7 +111,7 @@ uv run zudo -d ./sudo_backup -s 4
 
 ### 检查 API 是否可用
 
-`check` 用同一套 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` 配置，向模型发送一条最小的对话请求（不带工具、不限制 Token，和阶段 2 的请求一样，同样忽略系统代理），并输出耗时、模型回复和 Token 用量：
+`check` 用同一套 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` 配置，通过流式请求向模型发送一条最小的对话请求（不带工具、不限制 Token，和阶段 2 的请求一样，同样忽略系统代理），完整接收回复后输出耗时、模型回复和 Token 用量：
 
 ```bash
 uv run check                       # 退出码 0 表示模型正常响应，1 表示失败，130 表示被 Ctrl+C 中断
@@ -130,6 +132,7 @@ src/zudo/
 ├── mirror.py              # 远程路径的校验与规范化，及其本地镜像路径（<输出目录>/zudo/<远程路径>）
 ├── llm/                   # 与大模型相关的一切
 │   ├── client.py          #   AsyncOpenAI 客户端（忽略系统代理）
+│   ├── streaming.py       #   流式 chat-completions 请求与 chunk 聚合（文本、工具调用、usage）
 │   ├── health.py          #   接口检查：向模型发一条最小请求，归类失败原因
 │   ├── runner.py          #   AgentRunner：通用的 tool-calling 对话循环
 │   ├── usage.py           #   TokenUsage / UsageLedger：按阶段、按 Agent 累加 Token 用量

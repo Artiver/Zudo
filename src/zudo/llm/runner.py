@@ -11,6 +11,7 @@ from loguru import logger
 from openai import AsyncOpenAI
 
 from ..config import AgentConfig
+from .streaming import create_completion
 from .tools import AgentTools, parse_arguments
 from .usage import TokenUsage
 
@@ -58,7 +59,7 @@ class AgentRunner:
             if allowed_tools:
                 request["tools"] = list(allowed_tools)
                 request["tool_choice"] = "auto"
-            response = await self.client.chat.completions.create(**request)
+            response = await create_completion(self.client, **request)
             usage = getattr(response, "usage", None)
             tokens.add(usage)
             if on_usage is not None:
